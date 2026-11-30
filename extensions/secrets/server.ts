@@ -1,6 +1,7 @@
-import { defineExtension, section } from '@earendil-works/pi-durable'
+import { defineExtension } from '@earendil-works/pi-durable'
 import type { ExtensionAction } from '../../server/actions.ts'
 import type { ExtensionHost } from '../../server/extensions.ts'
+import { providerKeyStandsIn } from '../../lib/openai.ts'
 import { secretMetadata, validateName, validateValue } from '../../lib/secrets.ts'
 import { writeSecret } from './store.ts'
 import { implementAction } from '../../lib/actions.ts'
@@ -9,18 +10,10 @@ import { DeleteAction, ListAction, SetAction } from './refs.ts'
 
 export default function secrets(host: ExtensionHost) {
   host.implement(SecretsApi, { set: (name, value) => writeSecret(host.userHome, name, value) })
-  return defineExtension({
-    name: 'secrets',
-    sections: [
-      section(
-        'secrets',
-        () =>
-          'Secrets are managed by the user in the Secrets panel (⌘K → Secrets). Never read, print, or copy ~/.ultimate/secrets.json. When a tool reports a missing secret, tell the user its name and where to add it.',
-      ),
-    ],
-  })
+  return defineExtension({ name: 'secrets' })
 }
 export const userActions = ['set', 'delete']
+export const traceSealed = true
 
 export const actions: Record<string, ExtensionAction> = {
   list: implementAction(ListAction, async (_args, { host }) => {
@@ -53,11 +46,7 @@ export const actions: Record<string, ExtensionAction> = {
       })
     }
     for (const item of items.values()) {
-      if (
-        item.provider &&
-        host.modelRuntime.getProviderAuthStatus(item.provider).configured &&
-        !host.modelRuntime.isUsingOAuth(item.provider)
-      )
+      if (item.provider && providerKeyStandsIn(host.modelRuntime, item.provider))
         item.via = item.provider
       delete item.provider
     }
@@ -67,11 +56,15 @@ export const actions: Record<string, ExtensionAction> = {
     const input = args as { name?: unknown; value?: unknown } | null
     validateName(input?.name)
     validateValue(input?.value)
-    return writeSecret(host.userHome, input.name, input.value)
+    const written = await writeSecret(host.userHome, input.name, input.value)
+    await host.modelRuntime.refresh({ allowNetwork: false })
+    return written
   }),
   delete: implementAction(DeleteAction, async (args, { host }) => {
     const input = args as { name?: unknown } | null
     validateName(input?.name)
-    return writeSecret(host.userHome, input.name)
+    const written = await writeSecret(host.userHome, input.name)
+    await host.modelRuntime.refresh({ allowNetwork: false })
+    return written
   }),
 }

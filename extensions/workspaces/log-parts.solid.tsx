@@ -20,8 +20,9 @@ import {
   useNow,
 } from '@/sdk/solid'
 import type { LandingTone } from './landing.solid.tsx'
-import { inProgress, tookFor, visibleSteps } from './steps.ts'
+import { inProgress, tookFor, visibleSteps } from './steps.web.ts'
 import type { LanderOutcome, LanderStep } from './types.ts'
+import { restartBadge, restartLine } from './restart.shared.ts'
 
 export const short = (sha: string) => sha.slice(0, 7)
 export const time = (at: number) => formatTime(at, true)
@@ -37,6 +38,11 @@ export function headline(outcome: LanderOutcome, target?: string) {
   if (outcome.pushed) return `${landed} · pushed to ${outcome.pushed}`
   return `${landed} · ${outcome.reason ?? 'not pushed'}`
 }
+
+export const badges = (outcome: LanderOutcome) => [
+  ...(outcome.needsRestart ? [restartBadge(outcome)] : []),
+  ...(outcome.flaky?.length ? ['flaky'] : []),
+]
 
 function Weight(props: { weight: NonNullable<LanderOutcome['weight']> }) {
   const tokens = () => props.weight.tokens
@@ -73,7 +79,9 @@ export function OutcomeBody(props: { outcome: LanderOutcome; context: string }) 
         {(command) => <p class="text-warning">flaky: {command}</p>}
       </For>
       <Show when={props.outcome.needsRestart}>
-        <p class="text-warning">Needs restart.</p>
+        <p class={props.outcome.restartsItself ? 'text-muted-foreground' : 'text-warning'}>
+          {restartLine(props.outcome.restartsItself)}
+        </p>
       </Show>
       <Show when={props.outcome.hint}>
         <p class="text-muted-foreground">{props.outcome.hint}</p>

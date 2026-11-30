@@ -18,7 +18,7 @@ import {
   switchConversation,
   type SolidToolProps,
 } from '@/sdk/solid'
-import { openAutomation, openAutomationsPanel } from './navigation.ts'
+import { openAutomation, openAutomationsPanel } from './navigation.web.ts'
 
 const shell = { openPanel, showSurface, switchConversation }
 const words = (value: unknown) => (typeof value === 'string' ? value : '')
@@ -49,7 +49,7 @@ export function AutomationCall(props: SolidToolProps) {
     args().event || args().condition ? Zap : ask() ? Radar : schedule() ? CalendarClock : Timer
   const destination = () => (id() ? `Show ${id()} in Automations` : 'Show Automations')
   return (
-    <Tool defaultOpen={props.call.status === 'error'}>
+    <Tool>
       <div class="flex items-center">
         <ToolHeader
           aria-label={`Toggle automation ${action()} call ${props.call.id}`}

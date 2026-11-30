@@ -3,6 +3,7 @@ import { webModule } from '../lib/web-alias.ts'
 import path from 'node:path'
 import { apiSummary } from '../lib/api-files.ts'
 import { coreTier } from '../shared/extension-api.ts'
+import { declaredExtensions } from '../lib/declared.ts'
 
 interface ImportNode {
   type?: string
@@ -66,6 +67,11 @@ interface Comment {
   end: number
 }
 
+const extensionFolderOf = (filename: string) => {
+  const parts = path.relative(process.cwd(), filename).split(path.sep)
+  const at = parts[0] === '.ultimate' ? 1 : 0
+  return parts[at] === 'extensions' && parts[at + 1] ? parts.slice(0, at + 2).join('/') : undefined
+}
 const extensionOf = (filename: string) => {
   const parts = path.relative(process.cwd(), filename).split(path.sep)
   const [directory, extension] = parts[0] === '.ultimate' ? parts.slice(1) : parts
@@ -111,6 +117,7 @@ const membersOf = (declaration: Node): Node[] =>
 const repositoryPath = (filename: string) =>
   path.relative(process.cwd(), filename).split(path.sep).join('/')
 const solidFile = (filename: string) => filename.endsWith('.solid.tsx')
+const runsInBrowser = (filename: string) => /\.(tsx|web\.ts|shared\.ts)$/.test(filename)
 const bridgeFile = 'web/src/sdk/contribution.solid.tsx'
 const sdkEntries = ['web/src/sdk/solid.ts']
 const uiKitFile = (filename: string) =>
@@ -129,6 +136,27 @@ const localModule = (filename: string, source: string) => {
     .find((file) => existsSync(file) && statSync(file).isFile())
   return found ?? base
 }
+function trackNamedImports(context: Context, modules: string[], names: string[]) {
+  const imports = new Map<string, string>()
+  return {
+    imports,
+    Program: (node: Node) => {
+      for (const statement of (node.body as Node[] | undefined) ?? []) {
+        if (statement.type !== 'ImportDeclaration' || statement.importKind === 'type') continue
+        const source = statement.source?.value
+        if (typeof source !== 'string') continue
+        for (const specifier of statement.specifiers ?? []) {
+          const exported = specifier.imported?.name
+          const local = specifier.local?.name
+          if (!exported || !local || !names.includes(exported)) continue
+          const target = localModule(context.filename, source)
+          if (target && modules.includes(repositoryPath(target))) imports.set(local, exported)
+        }
+      }
+    },
+  }
+}
+
 const staticString = (value: Node | null | undefined): unknown =>
   value?.type === 'JSXExpressionContainer'
     ? staticString(value.expression)
@@ -170,17 +198,25 @@ const tierOf = (statement: Node) =>
     ? statement.declaration.declarations?.find((declarator) => declarator.id?.name === 'tier')
     : undefined
 
-const tiers = new Map<string, boolean>()
-/** Whether `extensions/<name>` declares the core tier in its api.ts (`coreTier`), read once per lint process. */
-function coreExtension(name: string) {
-  let core = tiers.get(name)
-  if (core === undefined) {
-    const file = path.join(process.cwd(), 'extensions', name, 'api.ts')
-    core = existsSync(file) && coreTier.test(readFileSync(file, 'utf8'))
-    tiers.set(name, core)
+/** `export const requires = [...]` or `export const wants = [...]`, an api.ts's declared extensions. */
+const declarationOf = (statement: Node) =>
+  statement.type === 'ExportNamedDeclaration' &&
+  statement.declaration?.type === 'VariableDeclaration' &&
+  statement.declaration.declarations?.length === 1 &&
+  ['requires', 'wants'].includes(statement.declaration.declarations[0].id?.name ?? '')
+
+const apiTexts = new Map<string, string>()
+function apiText(folder: string) {
+  let text = apiTexts.get(folder)
+  if (text === undefined) {
+    const file = path.join(process.cwd(), folder, 'api.ts')
+    text = existsSync(file) ? readFileSync(file, 'utf8') : ''
+    apiTexts.set(folder, text)
   }
-  return core
+  return text
 }
+
+const coreExtension = (name: string) => coreTier.test(apiText(path.join('extensions', name)))
 
 const propertyName = (node: Node | undefined) =>
   node?.computed ? node.property?.value : (node?.property?.name ?? node?.property?.value)
@@ -342,7 +378,7 @@ export default {
           )
             context.report({
               node,
-              message: `ui-sdk is in beta and changes weekly, so its components are wrapped once in our UI kit, which also carries the theme. Import the component from @/components/ui; for a behavior the kit lacks, compose it with definePrimitive from @ui-sdk/core.`,
+              message: `ui-sdk is in beta and changes weekly, so its components are wrapped once in our UI kit, which also carries the theme. Import the component from its file in @/components/ui/, such as @/components/ui/switch.solid.tsx; for a behavior the kit lacks, compose it with definePrimitive from @ui-sdk/core.`,
             })
         }
         return {
@@ -364,7 +400,7 @@ export default {
               context.report({
                 node,
                 message:
-                  "A native form submit carries no source, so a change an agent submits is recorded as the person's. Use the kit's Form from @/components/ui and start the change in its type=\"submit\" Button's onClick, which Enter in a field presses too.",
+                  "A native form submit carries no source, so a change an agent submits is recorded as the person's. Use the kit's Form from @/components/ui/form.solid.tsx and start the change in its type=\"submit\" Button's onClick, which Enter in a field presses too.",
               })
             if (
               node.name?.type === 'JSXIdentifier' &&
@@ -375,7 +411,7 @@ export default {
               context.report({
                 node,
                 message:
-                  "The agent bridge sees only kit parts, so an agent can neither find nor press a bare <button>, and its click is recorded without a source. Use the kit's Button from @/components/ui (size={null} variant={null} for an unstyled one) with a name unique on the page.",
+                  "The agent bridge sees only kit parts, so an agent can neither find nor press a bare <button>, and its click is recorded without a source. Use the kit's Button from @/components/ui/button.solid.tsx (size={null} variant={null} for an unstyled one) with a name unique on the page.",
               })
           },
           JSXAttribute(node: Node & { name?: Node }) {
@@ -386,8 +422,59 @@ export default {
             if (component)
               context.report({
                 node,
-                message: `A hand-made role="${role}" lacks the keyboard, focus and ARIA behavior people and agents rely on, and the agent bridge cannot see it. Use the kit's ${component} from @/components/ui.`,
+                message: `A hand-made role="${role}" lacks the keyboard, focus and ARIA behavior people and agents rely on, and the agent bridge cannot see it. Use the kit's ${component} from its file in @/components/ui/.`,
               })
+          },
+        }
+      },
+    },
+    'no-ungrouped-menu-label': {
+      meta: { schema: [] },
+      create(context: Context) {
+        const { imports, Program } = trackNamedImports(
+          context,
+          ['web/src/components/ui/dropdown-menu.solid.tsx'],
+          ['DropdownMenuContent', 'DropdownMenuLabel'],
+        )
+        type Element = Node & { openingElement?: Node & { name: Node } }
+        const part = (element: Element | null | undefined) =>
+          imports.get(element?.openingElement?.name.name ?? '')
+        return {
+          Program,
+          JSXElement(node: Element) {
+            if (part(node) === 'DropdownMenuLabel' && part(node.parent) === 'DropdownMenuContent')
+              context.report({
+                node: node.openingElement ?? node,
+                message:
+                  'A DropdownMenuLabel directly in DropdownMenuContent throws because it has no group to label. Put it inside a DropdownMenuGroup or DropdownMenuRadioGroup.',
+              })
+          },
+        }
+      },
+    },
+    'no-ui-state-hook-in-prop': {
+      meta: { schema: [] },
+      create(context: Context) {
+        const { imports, Program } = trackNamedImports(
+          context,
+          [...sdkEntries, 'web/src/sdk/hooks.ts'],
+          ['useUiState', 'useExtensionUiState'],
+        )
+        return {
+          Program,
+          CallExpression(node: Node) {
+            if (node.callee?.type !== 'Identifier') return
+            const hook = imports.get(node.callee.name ?? '')
+            if (!hook) return
+            for (let parent = node.parent; parent; parent = parent.parent) {
+              if (functionTypes.includes(parent.type)) return
+              if (parent.type !== 'JSXAttribute' && parent.type !== 'JSXSpreadAttribute') continue
+              context.report({
+                node,
+                message: `A Solid prop is a getter, so calling ${hook} there creates new reactive state on each read. Call it once in the component body and pass its result to the prop.`,
+              })
+              return
+            }
           },
         }
       },
@@ -437,12 +524,51 @@ export default {
         }
       },
     },
+    'instructions-from-definitions': {
+      meta: { schema: [] },
+      create(context: Context) {
+        const readsDefinition = (node: Node | null | undefined): boolean => {
+          if (!node || typeof node !== 'object') return false
+          if (
+            node.type === 'MemberExpression' &&
+            !node.computed &&
+            node.property?.name === 'instructions'
+          )
+            return true
+          return Object.entries(node).some(
+            ([key, value]) =>
+              key !== 'parent' &&
+              (Array.isArray(value) ? value : [value]).some(
+                (child) =>
+                  !!child && typeof child === 'object' && 'type' in child && readsDefinition(child),
+              ),
+          )
+        }
+        return {
+          CallExpression(node: Node) {
+            if (node.callee?.type !== 'Identifier' || node.callee.name !== 'configure') return
+            for (const argument of node.arguments ?? []) {
+              if (argument.type !== 'ObjectExpression') continue
+              for (const property of argument.properties ?? []) {
+                if (property.type !== 'Property' || property.key?.name !== 'instructions') continue
+                if (readsDefinition(property.value as Node)) continue
+                context.report({
+                  node: property,
+                  message:
+                    'A prompt written in code is an agent nobody can see, move or edit in the Agents panel. Ship it as an agent definition (extensions/<name>/agents/<name>.md), load it with agentDefinitions, and configure from its .instructions.',
+                })
+              }
+            }
+          },
+        }
+      },
+    },
     'no-raw-stream': {
       meta: { schema: [] },
       create(context: Context) {
         const why =
           'One stream to Ultimate keeps every page live and reconnecting, and runs each read once for all of them'
-        const raw = `${why}: read state with useDoc/useDocOf and useAction, and call the server with api.action from @/sdk (docs/extensions/sdk.md), not fetch or a socket of your own to /api. Anything else, such as an external API or your surface's own backend, is yours to call.`
+        const raw = `${why}: read state with useDoc/useDocOf and useAction, and call the server with api.action from @/sdk/solid (docs/extensions/sdk.md), not fetch or a socket of your own to /api. Anything else, such as an external API or your surface's own backend, is yours to call.`
         const polled = `${why}: a timer that calls api.action or refetch polls once per page. Give useAction an \`every\` (the server runs the read and pushes changes) or an \`on\` that changes with what it reads (docs/extensions/sdk.md).`
         const toApi = (url: Node | undefined) => {
           const text =
@@ -635,7 +761,7 @@ export default {
       meta: { schema: [] },
       create(context: Context) {
         const message =
-          'A timer guesses when something has happened, so it is slow when it waits too long and wrong when it waits too little: react to the event, document, observer or AbortSignal that says so. When time itself is the reason, use the helper from lib/timers.ts that names it (debounce, batch, deadline, within, retryAfter, every, pace, nextTurn).'
+          'A timer guesses when something has happened, so it is slow when it waits too long and wrong when it waits too little: react to the event, document, observer or AbortSignal that says so. When time itself is the reason, use the helper from lib/timers.shared.ts that names it (debounce, batch, deadline, within, retryAfter, every, pace, nextTurn).'
         const imported = (node: Node) => {
           if (/^(node:)?timers(\/promises)?$/.test(String(node.source?.value)))
             context.report({ node, message })
@@ -675,7 +801,7 @@ export default {
             context.report({
               node,
               message:
-                "test/helpers.ts imports the server, and a web test is type-checked by tsconfig.web.json, which then fails as 'Invalid tsconfig'. Use the browser-safe helpers in test/web (solid-dom-setup.ts, fake-source.ts, agent-names.ts) and vi.advanceTimersByTimeAsync or settle() instead of until.",
+                'test/helpers.ts brings the whole server and real-time waits into a page test, which then runs slow and reaches what a page never could. Use the browser-safe helpers in test/web (solid-dom-setup.ts, fake-source.ts, agent-names.ts) and vi.advanceTimersByTimeAsync or settle() instead of until.',
             })
         }
         return { ImportDeclaration: check, ImportExpression: check }
@@ -737,7 +863,7 @@ export default {
       meta: { schema: [] },
       create(context: Context) {
         const message =
-          'Work started and not awaited is lost on a crash and never retried: create it as a task in the commit that decides it (defineEffect from lib/effect.ts), or await it. Name the two exceptions from lib/errors.ts: rebuiltOnOpen(why, work) when open derives it again (a projection, a cache, a sweep), inProcess(why, work) when it belongs to this process only (a request, a stream, a child process, shutdown).'
+          'Work started and not awaited is lost on a crash and never retried: create it as a task in the commit that decides it (defineEffect from lib/effect.ts), or await it. Name the two exceptions from lib/errors.shared.ts: rebuiltOnOpen(why, work) when open derives it again (a projection, a cache, a sweep), inProcess(why, work) when it belongs to this process only (a request, a stream, a child process, shutdown).'
         const unowned = (node: Node | undefined): boolean => {
           if (node?.type === 'UnaryExpression' && node.operator === 'void')
             return node.argument?.type === 'CallExpression'
@@ -762,7 +888,7 @@ export default {
           context.report({
             node,
             message:
-              'A swallowed error hides a bug where nobody looks: handle it, or let it go by name from lib/errors.ts (ignoring(isMissing), meansNone, overshadowed, settled; keepLast for a read in the browser).',
+              'A swallowed error hides a bug where nobody looks: handle it, or let it go by name from lib/errors.shared.ts (ignoring(isMissing), meansNone, overshadowed, settled; keepLast for a read in the browser).',
           })
         const empty = (fn: Node | undefined) => {
           if (!fn || !['ArrowFunctionExpression', 'FunctionExpression'].includes(fn.type))
@@ -801,12 +927,42 @@ export default {
         }
       },
     },
+    'browser-file-names': {
+      meta: { schema: [] },
+      create(context: Context) {
+        const check = (node: ImportNode) => {
+          const source = node.source?.value
+          if (typeof source !== 'string' || !source.startsWith('.')) return
+          if (!['', '.ts'].includes(path.extname(source))) return
+          if (node.importKind === 'type' || node.exportKind === 'type') return
+          const target = resolved(context.filename, source)
+          const [directory] = target[0] === '.ultimate' ? target.slice(1) : target
+          const file = target.at(-1) ?? ''
+          if (
+            !['extensions', 'lib'].includes(directory) ||
+            /\.(web|shared)\.ts$/.test(file) ||
+            file === 'refs.ts'
+          )
+            return
+          context.report({
+            node,
+            message: `Lint and the build tell browser code from server code by its file name, so an unsuffixed file the page runs escapes the browser rules. ${target.join('/')} runs in the page: name it *.web.ts when only the browser runs it, *.shared.ts when the server runs it too, or import it with \`import type\`.`,
+          })
+        }
+        return {
+          ImportDeclaration: check,
+          ImportExpression: check,
+          ExportNamedDeclaration: check,
+          ExportAllDeclaration: check,
+        }
+      },
+    },
     'api-only-imports': {
       meta: { schema: [] },
       create(context: Context) {
         const own = extensionOf(context.filename)
         if (!own) return {}
-        const browser = context.filename.endsWith('.tsx')
+        const browser = runsInBrowser(context.filename)
         const allowed = browser ? ['refs.ts', 'ui.solid.tsx'] : ['api.ts']
         const how = browser
           ? 'its refs.ts (the refs of its documents and actions) or its ui.solid.tsx (its components, hooks and points)'
@@ -857,6 +1013,41 @@ export default {
         }
       },
     },
+    'declared-requires': {
+      meta: { schema: [] },
+      create(context: Context) {
+        const own = extensionOf(context.filename)
+        const folder = extensionFolderOf(context.filename)
+        if (!own || !folder || (coreExtension(own) && coreTier.test(apiText(folder)))) return {}
+        const declared = declaredExtensions(apiText(folder), path.join(folder, 'api.ts'))
+        const check = (node: ImportNode) => {
+          const source = node.source?.value
+          if (typeof source !== 'string' || !source.startsWith('.')) return
+          if (node.importKind === 'type' || node.exportKind === 'type') return
+          const target = resolved(context.filename, source)
+          const [directory, extension, file] = target[0] === '.ultimate' ? target.slice(1) : target
+          if (
+            directory !== 'extensions' ||
+            extension === own ||
+            !['ui.solid.tsx', 'refs.ts'].includes(file) ||
+            coreExtension(extension) ||
+            declared.requires.includes(extension) ||
+            declared.wants.includes(extension)
+          )
+            return
+          context.report({
+            node,
+            message: `An optional extension can be turned off, and its browser code then runs without its server, so whatever uses it half-works with no word why. ${own} runs ${extension}'s browser code: declare it in ${folder}/api.ts, \`export const requires = ['${extension}']\` when ${own} cannot work without it (discovery then keeps ${own} off and says why), or \`export const wants = ['${extension}']\` when ${own} works without it and hides what needs it.`,
+          })
+        }
+        return {
+          ImportDeclaration: check,
+          ImportExpression: check,
+          ExportNamedDeclaration: check,
+          ExportAllDeclaration: check,
+        }
+      },
+    },
     'api-file-shape': {
       meta: { schema: [] },
       create(context: Context) {
@@ -874,7 +1065,6 @@ export default {
             return report(node, `${file} is a contract: it imports no node:* module.`)
           const target = source.startsWith('.') ? resolved(context.filename, source) : undefined
           if (file === 'refs.ts') {
-            // The browser imports refs.ts (tsconfig.web.json), so it may not reach server code even for types.
             if (node.importKind !== 'type')
               return target?.[0] === 'shared' || onlyDefineEntry(node)
                 ? undefined
@@ -885,11 +1075,12 @@ export default {
             if (
               target &&
               (['server', 'bin', 'lib', 'web'].includes(target[0]) ||
-                (target[0] === 'extensions' && !extensionFile(target, 'refs.ts', 'types.ts')))
+                (target[0] === 'extensions' &&
+                  !extensionFile(target, 'refs.ts', 'types.ts', 'types.shared.ts')))
             )
               report(
                 node,
-                "refs.ts is browser-safe: it imports types only from packages, shared/ and extensions' refs.ts or types.ts.",
+                "refs.ts is browser-safe: it imports types only from packages, shared/ and extensions' refs.ts, types.ts or types.shared.ts.",
               )
             return
           }
@@ -939,6 +1130,12 @@ export default {
                     statement,
                     "An extension declares its tier as `export const tier = 'core'` or not at all.",
                   )
+              } else if (file === 'api.ts' && declarationOf(statement)) {
+                if (!documented(context, statement))
+                  report(
+                    statement,
+                    'Document each declaration: what the extension does with that extension.',
+                  )
               } else if (
                 statement.type === 'ExportNamedDeclaration' &&
                 statement.declaration?.type === 'VariableDeclaration' &&
@@ -964,7 +1161,7 @@ export default {
                   statement,
                   file === 'refs.ts'
                     ? 'refs.ts holds only contracts: imports, `export const X = docRef/actionRef/defineEvent/defineEntry(...)` and types.'
-                    : "api.ts holds only contracts: imports, `export const X = defineApi/defineDoc/defineEntry(...)`, re-exports of its refs.ts (where event tokens live, for the browser too), types and `export const tier = 'core'`.",
+                    : "api.ts holds only contracts: imports, `export const X = defineApi/defineDoc/defineEntry(...)`, re-exports of its refs.ts (where event tokens live, for the browser too), types, `export const tier = 'core'` and the extensions it `requires` or `wants`.",
                 )
             }
             for (const statement of body) {

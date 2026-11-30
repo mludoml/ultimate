@@ -1,5 +1,5 @@
 import type { ContextEdit, ConversationId, Cursor, EntryId, Tx } from '@earendil-works/pi-durable'
-import { parseConversationId, parseEntryId, offsetEntryId } from '../../lib/ids.ts'
+import { parseConversationId, parseEntryId, offsetEntryId } from '../../lib/ids.shared.ts'
 import type { Context } from '@earendil-works/chord/context'
 import { BACKGROUND_CONTEXT as context } from '@earendil-works/chord/context'
 import type { Message } from '@earendil-works/pi-ai'
@@ -14,9 +14,8 @@ import {
 import { implementAction } from '../../lib/actions.ts'
 import type { ActionInput } from '../../lib/actions.ts'
 import { git } from '../../lib/git.ts'
-import { meansNone } from '../../lib/errors.ts'
+import { meansNone } from '../../lib/errors.shared.ts'
 import type { ExtensionHost } from '../../server/extensions.ts'
-import { defineEvent } from '../../shared/events.ts'
 import { Committed } from '../coding-tools/api.ts'
 import { ConversationsApi } from '../conversations/api.ts'
 import type { ResponseReceipt } from '../conversations/summary.ts'
@@ -28,10 +27,10 @@ import { NodeExecutionEnv } from '@earendil-works/pi-durable/env/node'
 import type { JsonValue } from '@earendil-works/chord/json'
 import type { EventData, EventRecord, EventToken } from '../../shared/events.ts'
 import { WorkspacesApi } from '../workspaces/api.ts'
-import { Roots } from './api.ts'
+import { Replies, Roots } from './api.ts'
 import { RewindAction, RewindPreviewAction, Rewound } from './refs.ts'
 import type { RewindDependent, RewindFile } from './refs.ts'
-import { RewoundEntry, RewoundDependentEntry } from './entries.ts'
+import { RewoundEntry, RewoundDependentEntry } from './entries.shared.ts'
 
 type View = {
   entries: readonly { id: EntryId; kind: string }[]
@@ -44,17 +43,15 @@ type Facts = {
 }
 
 type FactsAtContextRevision = { revision: EntryId | null; facts: Facts }
-const BoardSentByKind = defineEvent<{ from: ConversationId | 'user'; to: ConversationId | 'user' }>(
-  'board.sent',
-)
 
 const EVENTS_PER_PAGE = 5000
 
 const SUMMARY_SYSTEM =
   'Summarize the part of a coding conversation the user set aside by going back to an earlier point. The agent will continue from that earlier point and reads this summary instead. In short Markdown bullets: what was tried, decided and achieved, what is unfinished. Preserve exact file paths, names and errors. Do not continue the conversation; output only the summary.'
 
-export async function refusal(tx: Tx, id: ConversationId, at: EntryId) {
+async function refusal(host: ExtensionHost, tx: Tx, id: ConversationId, at: EntryId) {
   if (!(await tx.conversation(id))) return `No conversation #${id}`
+  if ((await tx.doc(host.metadata, id)).external) return 'ACP conversations cannot go back.'
   if ((await tx.doc(Roots, ROOT_CONVERSATION_ID)).roots.includes(id))
     return "Roots can't go back: a root's context is its tally."
   const found = await tx.scanEntries({ conversationId: id, minEntryId: at, maxEntryId: at }, 1)
@@ -99,7 +96,7 @@ export function rewindPlan(current: View, past: View, at: EntryId) {
 const rows = (text: string) => text.split('\n').filter(Boolean)
 const numstatLinesOrZeroForBinary = (count: string) => Number(count) || 0
 
-// Pi upstream: @earendil-works/pi-durable@1.6.0 src/tools/path-utils.ts — copied unexported normalizeToolPath (unicode spaces, leading @), which edit and write apply before env.absolutePath. Drop when Pi exports resolveToolPath's normalization.
+// Pi upstream: @earendil-works/pi-durable@1.7.0 src/tools/path-utils.ts — copied unexported normalizeToolPath (unicode spaces, leading @), which edit and write apply before env.absolutePath. Drop when Pi exports resolveToolPath's normalization.
 const UNICODE_SPACES = /[\u00A0\u2000-\u200A\u202F\u205F\u3000]/g
 function normalizeToolPath(path: string) {
   const normalized = path.replace(UNICODE_SPACES, ' ')
@@ -246,14 +243,8 @@ async function checkoutAndTreeFactsAfterEntry(
         id: event.data.id,
         via: event.data.kind === 'branch' ? 'branch' : 'subagent',
       })
-  for (const { data } of await allEventsAfterEntryAscending(BoardSentByKind))
-    if (
-      data.from === id &&
-      typeof data.to === 'number' &&
-      data.to !== id &&
-      !dependents.has(data.to)
-    )
-      dependents.set(data.to, { id: data.to, via: 'message' })
+  for (const to of (await host.want(Replies)?.messaged(id, at)) ?? [])
+    if (!dependents.has(to)) dependents.set(to, { id: to, via: 'message' })
   return {
     files,
     commits: after.map((event) => ({ sha: event.data.sha, subject: event.data.subject })),
@@ -388,7 +379,7 @@ export function rewindTask(host: ExtensionHost) {
           const text = noteText(id, at, found, summary)
           await runtime.commit(async (tx) => {
             const refused =
-              (await refusal(tx, id, at)) ??
+              (await refusal(host, tx, id, at)) ??
               (await refuseMovedContextBeforeWrites(tx, id, revision))
             if (refused) throw new Error(refused)
             const entry = await tx.appendEntry(id, {
@@ -480,7 +471,7 @@ export const rewindActions = {
     const { id, at } = point(args)
     const summaryModel = !!(await host.need(ConversationsApi).summaryModel())
     const empty = { steps: 0, files: [], commits: [], dependents: [], summaryModel }
-    const refused = await host.harness().commit((tx) => refusal(tx, id, at), context)
+    const refused = await host.harness().commit((tx) => refusal(host, tx, id, at), context)
     if (refused) return { ...empty, refused }
     const { plan } = await contextViewsAndRevision(host, id, at, context)
     if (!plan.edits.length) return { ...empty, refused: nothing }
@@ -494,7 +485,7 @@ export const rewindActions = {
     const { id, at } = point(args)
     const summarize = (args as { summarize?: unknown }).summarize === true
     const task = await host.harness().commit(async (tx) => {
-      const refused = await refusal(tx, id, at)
+      const refused = await refusal(host, tx, id, at)
       if (refused) throw new Error(refused)
       return tx.createTask(
         rewindTask(host),

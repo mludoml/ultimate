@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto'
 import { BACKGROUND_CONTEXT as context } from '@earendil-works/chord/context'
 import type { AuthEvent, AuthPrompt, AuthType } from '@earendil-works/pi-ai'
 import {
+  AgentDoc,
   configure,
   defineDoc,
   defineExtension,
@@ -27,10 +28,11 @@ import {
   SetFamilyAction,
 } from './refs.ts'
 import type { SaveFamilies } from './refs.ts'
-import { DEFAULT_FAMILY } from '../../lib/families.ts'
+import { DEFAULT_FAMILY } from '../../lib/families.shared.ts'
 import { familiesView, saveFamilies, setDefault } from './families.ts'
-import { fallback } from './fallback.ts'
-import { inProcess } from '../../lib/errors.ts'
+import { checkLogin, fallback, loginChecks as newLoginChecks } from './fallback.ts'
+import { inProcess } from '../../lib/errors.shared.ts'
+import { checkpointEvery } from '../../shared/checkpoint.ts'
 
 type MutableJson<T> = T extends readonly (infer U)[]
   ? MutableJson<U>[]
@@ -48,7 +50,7 @@ export type LoginFlow = {
 }
 export const Logins = defineDoc<{ flows: Record<string, LoginFlow> }>({
   kind: LoginDoc.kind,
-  checkpointWhen: () => false,
+  checkpointWhen: checkpointEvery(100),
   version: 1,
   scope: 'conversation',
   history: 'latest',
@@ -89,6 +91,7 @@ function running(host: ExtensionHost, args: ActionInput<{ flowId: string }>) {
 const withoutUndefined = <T>(value: T): MutableJson<T> => JSON.parse(JSON.stringify(value))
 
 export const userActions = ['login', 'answer', 'cancel', 'logout']
+export const traceSealed = true
 
 const invalidateLoginHealthBestEffort = async (host: ActionContext['host'], provider: string) =>
   host
@@ -117,6 +120,11 @@ export const actions = {
     return null
   }),
   setDefault: implementAction(SetDefaultAction, async (args, { host, conversationId }) => {
+    if (
+      conversationId !== undefined &&
+      (await host.harness().snapshot(host.metadata, conversationId, context))?.external
+    )
+      throw new Error('Set the model through Antigravity’s ACP controls')
     const change = await setDefault(host, text(args, 'model'))
     if (conversationId !== undefined)
       await host.harness().commit(async (tx) => {
@@ -253,6 +261,7 @@ export const actions = {
 
 export default function models(host: ExtensionHost) {
   const live = liveFlows(host)
+  const loginChecks = host.resource('models.login-checks', newLoginChecks)
   host.onOpen(async () => {
     await host.harness().commit(async (tx) => {
       const { flows } = await tx.doc(Logins, ROOT_CONVERSATION_ID)
@@ -267,8 +276,13 @@ export default function models(host: ExtensionHost) {
     name: 'models',
     hooks: [
       hook(GenerationTask, {
-        // Pi upstream: @earendil-works/pi-durable@1.6.0 — patched transactional beforeInput hook.
-        beforeInput: (_input, { tx, conversationId }) => fallback(host, tx, conversationId),
+        // Pi upstream: @earendil-works/pi-durable@1.7.0 — patched transactional beforeInput hook.
+        prepareInput: async ({ conversationId }, ctx) => {
+          const agent = await host.harness().snapshot(AgentDoc, conversationId, ctx)
+          await checkLogin(host, conversationId, agent?.model, loginChecks)
+        },
+        beforeInput: (_input, { tx, conversationId }) =>
+          fallback(host, tx, conversationId, loginChecks),
       }),
     ],
   })

@@ -134,6 +134,39 @@ describe('server reload', () => {
     expect(entry().server!.loadedAt).toBe(successful)
     expect(server.host.registry.snapshot().extension('counter')).toBe(installed)
   })
+  it('closes the rejected resource and runs the corrected shared opener once', async () => {
+    const source = (version: string, invalid = false) => `
+import { appendFile } from 'node:fs/promises'
+const key = 'shared-opener:test'
+export default (host) => {
+  host.resource(key, () => {
+    const state = { version: '${version}', opens: 0 }
+    host.onOpen(async () => { state.opens++ })
+    host.onClose(() => appendFile(host.home + '/closed.txt', '${version}\\n'))
+    return state
+  })
+  host.resource(key, () => { throw new Error('resource factory called twice') })
+  const tool = { name: 'duplicate', description: 'Test tool', execute: async () => ({}) }
+  return { name: 'shared-opener', tools: ${invalid ? '[tool, tool]' : '[]'} }
+}
+export const actions = {
+  state: (_, { host }) => host.resource(key, () => { throw new Error('resource not published') }),
+}
+`
+    const { server } = await fixture(false, { 'shared-opener': source('rejected', true) })
+    const info = () =>
+      server.system.current().extensions.find((extension) => extension.name === 'shared-opener')
+        ?.server
+    expect(info()?.error).toContain('two tools named duplicate')
+    const file = join(server.host.ultimateRoot, 'extensions/shared-opener/server.ts')
+    await writeFile(file, source('corrected'))
+    server.vite.watcher.emit('change', file)
+    await until(() => !!info()?.loadedAt && !info()?.error)
+    expect(
+      await server.extensions.invoke('shared-opener', 'state', null, new AbortController().signal),
+    ).toEqual({ version: 'corrected', opens: 1 })
+    expect(await readFile(join(server.host.home, 'closed.txt'), 'utf8')).toBe('rejected\n')
+  })
   it('reloads only the owning extension when files or directories are added or removed', async () => {
     const { server } = await fixture(false, {
       a: orderedSource('a'),
@@ -254,6 +287,32 @@ describe('server reload', () => {
   })
   // Landing c16450c (2026-11-09) changed a patch together with the extension using it: the extension hot-reloaded while
   // pnpm install was still relinking the package and failed with "useExchangeTap is not a function".
+  // Landing e58fea8 changed shared/ui-state.ts with extensions that read it: they hot-reloaded into the old core with the
+  // new document definition, every read of the stored document threw, and a lander and a subagent reporter faulted.
+  it('holds extension reloads once the core changed on disk, until the new core loads them', async () => {
+    const { server, options } = await fixture(true)
+    const stream = await attach(server)
+    const loaded = server.host.build().extensions.counter
+    await writeFile(join(options.ultimateRoot, 'shared/landed.ts'), 'export const landed = 1\n')
+    await writeFile(
+      join(options.ultimateRoot, 'extensions/counter/value.ts'),
+      "export const value = 'new'",
+    )
+    await until(() =>
+      stream.events.some(
+        (event) =>
+          event.name === 'notice' &&
+          (event.data as { message: string }).message.includes('reloads wait'),
+      ),
+    )
+    expect(server.host.build().extensions.counter).toBe(loaded)
+    await rm(join(options.ultimateRoot, 'shared/landed.ts'))
+    await until(() => server.host.build().extensions.counter !== loaded)
+    const installed = server.host.registry.snapshot().extension('counter')!
+    const section = installed.sections![0]
+    expect(await section.render({} as Parameters<typeof section.render>[0], context)).toBe('new')
+    await stream.close()
+  })
   it('loads no extension while an onBeforeLoad callback still waits, such as for an install', async () => {
     const install = { installed: true, waiting: 0, finish: () => {} }
     ;(globalThis as { testInstall?: typeof install }).testInstall = install

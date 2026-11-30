@@ -2,8 +2,8 @@ import { Check } from '@lucide/solid'
 import { For, Show, createMemo } from 'solid-js'
 import { ROOT, formatTokens, plural, useDocOf, useTranscript } from '@/sdk/solid'
 import type { CompactSummaryProps } from '@/sdk/solid'
-import { cacheBusts } from '../../lib/context-usage.ts'
-import { backgroundRow, counterparts, emptyMessages, landed, landedSha } from './data.ts'
+import { cacheBusts } from '../../lib/context-usage.shared.ts'
+import { backgroundRow, counterparts, emptyMessages, landed, landedSha } from './data.web.ts'
 import { MessagesDoc } from './refs.ts'
 import { Address } from './ui.solid.tsx'
 
@@ -16,12 +16,11 @@ export function StretchSummary(props: CompactSummaryProps) {
     const ids = new Set(props.entries.map((entry) => entry.id))
     return [...ids].reduce((sum, id) => sum + (byEntry.get(id)?.written ?? 0), 0)
   })
-  const rows = createMemo(() => {
-    const log = board() ?? emptyMessages
-    return props.rows
-      .map((row) => ({ row, background: backgroundRow(row, log) }))
-      .filter(({ row, background }) => background !== 'hidden' && row.entry.kind !== 'pi.system')
-  })
+  const rows = createMemo(() =>
+    props.rows
+      .map((row) => ({ row, background: backgroundRow(row) }))
+      .filter(({ row, background }) => background !== 'hidden' && row.entry.kind !== 'pi.system'),
+  )
   const shas = createMemo(() => [
     ...new Set(rows().flatMap(({ row: { entry } }) => (landed(entry) ? [landedSha(entry)] : []))),
   ])

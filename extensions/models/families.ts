@@ -1,7 +1,7 @@
 import { clampThinkingLevel } from '@earendil-works/pi-ai'
 import type { JsonObject } from '@earendil-works/pi-durable'
 import type { ExtensionHost } from '../../server/extensions.ts'
-import { discoverAgents } from '../../lib/agents.ts'
+import { agentDefinitions } from '../../lib/agents.ts'
 import {
   agentUser,
   BUILTIN_FAMILIES,
@@ -13,8 +13,8 @@ import {
   RECOMMENDED_THINKING,
   refName,
   refOf,
-} from '../../lib/families.ts'
-import type { Families, Feature, FamilySpec } from '../../lib/families.ts'
+} from '../../lib/families.shared.ts'
+import type { Families, Feature, FamilySpec } from '../../lib/families.shared.ts'
 import { mergeLayers, readFamilyLayers, writeFamilies } from '../../lib/families-settings.ts'
 import { readSettings, updateSettings, userSettingsPath } from '../../lib/settings.ts'
 import type { FamiliesView, FamilyUser, SaveFamilies } from './refs.ts'
@@ -56,12 +56,7 @@ async function read(host: ExtensionHost) {
   const project = await host.projectSettings()
   const layers = await readFamilyLayers(host.userHome, host.projectRoot, project)
   const config = mergeLayers(layers)
-  const { definitions } = await discoverAgents(
-    host.ultimateRoot,
-    host.projectRoot,
-    host.userHome,
-    host.modelRuntime,
-  )
+  const { definitions } = await agentDefinitions(host)
   return { project, layers, config, definitions }
 }
 

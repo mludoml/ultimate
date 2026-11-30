@@ -1,10 +1,10 @@
 import { LoaderCircle, X } from '@lucide/solid'
 import { createEffect, createSignal, For, Show } from 'solid-js'
 import { ROOT, formatTime, keepLast, useAction, useNow } from '@/sdk/solid'
-import { retryAfter } from '../../lib/timers.ts'
-import { clock, countdown } from './looks.ts'
+import { retryAfter } from '../../lib/timers.shared.ts'
+import { clock, countdown } from './looks.web.ts'
 import { DescribeAction } from './refs.ts'
-import { full, words } from './words.ts'
+import { full, words } from './words.web.ts'
 
 export function Preview(props: { schedule?: string }) {
   const [settled, setSettled] = createSignal<string>()
@@ -48,15 +48,10 @@ function Reading() {
 }
 
 function Description(props: { schedule: string }) {
-  const { data, error } = useAction(
-    DescribeAction,
-    {
-      get schedule() {
-        return props.schedule
-      },
-    },
-    { conversation: ROOT, onError: keepLast },
-  )
+  const { data, error } = useAction(DescribeAction, () => ({ schedule: props.schedule }), {
+    conversation: ROOT,
+    onError: keepLast,
+  })
   const now = useNow(1000)
   const perDay = () => {
     const next = data()?.next

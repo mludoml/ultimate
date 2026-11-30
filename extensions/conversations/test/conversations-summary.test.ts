@@ -47,7 +47,7 @@ import {
   TitleChanged,
   ReplySummarized,
   SummaryDiscarded,
-} from '../entries.ts'
+} from '../entries.shared.ts'
 
 it('schedules no summary task for intent, reply or spawn once automatic summaries are off, while askSummaryModel still answers', async () => {
   const f = await launch(false, true)
@@ -341,6 +341,7 @@ it.each([false, true])(
         name: 'spawn-replay',
         wraps: [
           {
+            kind: 'tool',
             tool: 'subagent',
             wrap: (tool: ToolRegistration): ToolRegistration => ({
               ...tool,
@@ -1050,6 +1051,37 @@ it.each([
     summary: 'Summary',
     ...(expected ? { feature: expected } : {}),
   })
+})
+
+it('parses summary JSON wrapped in a single markdown code fence', async () => {
+  const fenced = (text: string) =>
+    generateSummary(
+      {} as Models,
+      'Request',
+      new AbortController().signal,
+      true,
+      {
+        model: luna,
+        response: { provider: luna.provider, model: luna.id, stopReason: 'stop', text },
+      },
+      'intent',
+    )
+  const summary = JSON.stringify({
+    title: 'Improve the sidebar',
+    summary: 'Renders ``` fences and {nested braces} inside summary text.',
+  })
+  for (const text of [
+    '```json\n' + summary + '\n```',
+    '```\n' + summary + '\n```',
+    ' \n```json\n' + summary + '\n```\n ',
+  ])
+    await expect(fenced(text)).resolves.toEqual({
+      activity: '',
+      title: 'Improve the sidebar',
+      summary: 'Renders ``` fences and {nested braces} inside summary text.',
+    })
+  await expect(fenced('```json\n{"title": "Unbalanced')).rejects.toThrow(SyntaxError)
+  await expect(fenced('```json\n' + summary)).rejects.toThrow(SyntaxError)
 })
 
 const userMessage = (content: string) => ({ role: 'user' as const, content, timestamp: 1 })

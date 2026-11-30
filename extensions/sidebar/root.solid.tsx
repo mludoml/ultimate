@@ -1,4 +1,6 @@
 import type { ConversationId } from '@earendil-works/pi-durable'
+import type { JSX } from '@solidjs/web'
+import { ChevronRight } from '@lucide/solid'
 import { createMemo, For, mapArray, Show } from 'solid-js'
 import { Button } from '@/components/ui/button.solid.tsx'
 import {
@@ -8,12 +10,13 @@ import {
   formatTokens,
   keepLast,
   plural,
+  Provided,
   ROOT,
   useAction,
   useDocOf,
   useEvents,
 } from '@/sdk/solid'
-import { parseConversationId } from '../../lib/ids.ts'
+import { parseConversationId } from '../../lib/ids.shared.ts'
 import { Committed } from '../coding-tools/refs.ts'
 import { ActivityAction } from '../conversations/refs.ts'
 import { AgentMark, ConversationPhase, FeatureTag } from '../conversations/ui.solid.tsx'
@@ -29,15 +32,17 @@ import { RunsDoc } from '../subagents/refs.ts'
 import { ProgressAction } from '../workspaces/refs.ts'
 import type { WorkspaceIndex } from '../workspaces/types.ts'
 import { CommitCount, Review } from '../workspaces/ui.solid.tsx'
-import type { Landing } from './landings.ts'
-import { PreviewUp } from './points.ts'
+import type { Landing } from './landings.web.ts'
+import { earlierKey, foldLines } from './fold.web.ts'
+import type { FoldLine } from './fold.web.ts'
+import { PreviewUp, UnderRow } from './points.web.ts'
 import { ChildRow, EpicLine, RenameField, RowMenu, useRename } from './rows.solid.tsx'
 import { Section } from './section.solid.tsx'
-import { shell, useData, useSurface } from './state.solid.tsx'
+import { shell, useData, useSidebarState, useSurface } from './state.solid.tsx'
 import type { SidebarConversation } from './state.solid.tsx'
 import { SummaryHistory } from './summaries.solid.tsx'
-import { workOf } from './work.ts'
-import type { Work } from './work.ts'
+import { workOf } from './work.web.ts'
+import type { Work } from './work.web.ts'
 
 export function inFlight(
   conversation: SidebarConversation,
@@ -276,22 +281,95 @@ function PhasedFlightRow(props: {
         {(activity) => <ActivityLine activity={activity()} id={props.id} />}
       </Show>
       <EpicLine id={props.id} working={data.working().get(props.id) === 'self'} />
-      <FlightChildren id={props.id} depth={0} />
+      <Provided point={UnderRow} input={{ conversation: props.id }} />
+      <FlightChildren id={props.id} />
     </li>
   )
 }
 
-function FlightChildren(props: { id: ConversationId; depth: number }) {
+function FlightChildren(props: { id: ConversationId }) {
   const data = useData()
+  const [folds, setFolds] = useSidebarState<Record<string, string[]>>('folds', {})
+  const opened = () => folds()[props.id] ?? []
+  const quiet = (id: number) => {
+    const facts = {
+      id,
+      kind: 'subagent' as const,
+      runState: data.row(id)?.runState,
+      busy: data.byConversation(parseConversationId(id)).busy,
+      parked: data.parked(parseConversationId(id)),
+    }
+    const state = conversationState(facts, data.log())
+    return (
+      data.row(id) !== undefined &&
+      (state === 'done' || state === 'idle') &&
+      !conversationWait(facts, data.log(), data.timers())
+    )
+  }
+  const lines = createMemo(() =>
+    foldLines(
+      props.id,
+      (id) => data.subagents().get(parseConversationId(id)),
+      quiet,
+      new Set(opened()),
+    ),
+  )
+  const toggle = (key: string) => {
+    const keys = opened()
+    setFolds({
+      ...folds(),
+      [props.id]: keys.includes(key) ? keys.filter((each) => each !== key) : [...keys, key],
+    })
+  }
   return (
-    <For each={data.subagents().get(props.id)}>
-      {(id) => (
+    <For each={lines()} keyed={(line) => (line.kind === 'row' ? line.id : earlierKey(line.parent))}>
+      {(line) => (
         <>
-          <ChildRow id={id} depth={props.depth} />
-          <FlightChildren id={id} depth={props.depth + 1} />
+          <Show when={rowOf(line())}>
+            {(row) => (
+              <ChildRow
+                id={parseConversationId(row().id)}
+                depth={row().depth}
+                fold={row().fold}
+                onFold={() => toggle(String(row().id))}
+              />
+            )}
+          </Show>
+          <Show when={earlierOf(line())}>
+            {(earlier) => (
+              <EarlierLine
+                count={earlier().count}
+                open={earlier().open}
+                onToggle={() => toggle(earlierKey(earlier().parent))}
+              />
+            )}
+          </Show>
         </>
       )}
     </For>
+  )
+}
+
+const rowOf = (line: FoldLine) => (line.kind === 'row' ? line : undefined)
+const earlierOf = (line: FoldLine) => (line.kind === 'earlier' ? line : undefined)
+
+function EarlierLine(props: { count: number; open: boolean; onToggle: () => void }) {
+  return (
+    <Button
+      aria-expanded={props.open ? 'true' : 'false'}
+      aria-label={`${props.open ? 'Hide' : 'Show'} ${props.count} earlier finished subagents`}
+      class="mx-2 flex h-7 w-[calc(100%-1rem)] min-w-0 items-center justify-start gap-1.5 rounded-md pr-2 pl-5 text-left font-mono text-[10.5px] font-normal text-muted-foreground/70 outline-none hover:bg-sidebar-accent/50 hover:text-foreground focus-visible:ring-1 focus-visible:ring-ring focus-visible:ring-inset"
+      data-earlier-line
+      onClick={() => props.onToggle()}
+      size={null}
+      variant={null}
+    >
+      <ChevronRight
+        class={cn('-mx-0.5 size-3 shrink-0 transition-transform', props.open && 'rotate-90')}
+      />
+      <span class="min-w-0 flex-1 truncate pl-[18px]">{props.count} earlier</span>
+      <span class="shrink-0 text-[10px] text-success">done</span>
+    </Button>
   )
 }
 
@@ -382,9 +460,54 @@ function useFlightActivity(branches: () => readonly ConversationId[]) {
   }
 }
 
+export function StandingFlights(props: {
+  name: string
+  ids: readonly ConversationId[]
+  onConclude: (id: ConversationId, conclude: boolean) => void
+}) {
+  const data = useData()
+  const attention = createMemo(
+    () =>
+      props.ids.filter((id) => {
+        const state = conversationState(data.facts(id), data.log(), data.timers())
+        return state === 'waits' || state === 'failed'
+      }).length,
+  )
+  return (
+    <div class="ml-4 border-l border-border/60" data-standing-flights={props.name}>
+      <InFlight
+        badge={
+          <Show when={attention()}>
+            {(count) => (
+              <span
+                class="ml-auto rounded-full bg-amber-400/20 px-1.5 text-amber-700 tabular-nums dark:text-amber-300"
+                data-attention={count()}
+                title={count() === 1 ? '1 branch needs you' : `${count()} branches need you`}
+              >
+                {count()}
+              </span>
+            )}
+          </Show>
+        }
+        folded
+        id={`standing-${props.name}`}
+        ids={props.ids}
+        label="Branches"
+        name={`Branches of @${props.name}`}
+        onConclude={props.onConclude}
+      />
+    </div>
+  )
+}
+
 export function InFlight(props: {
   ids: readonly ConversationId[]
   onConclude: (id: ConversationId, conclude: boolean) => void
+  id?: string
+  label?: string
+  name?: string
+  folded?: boolean
+  badge?: JSX.Element
 }) {
   const data = useData()
   const runs = useDocOf(() => ROOT, RunsDoc)
@@ -403,7 +526,14 @@ export function InFlight(props: {
     })
   return (
     <Show when={props.ids.length > 0}>
-      <Section count={props.ids.length} id="in-flight" label="In flight">
+      <Section
+        badge={props.badge}
+        count={props.ids.length}
+        folded={props.folded}
+        id={props.id ?? 'in-flight'}
+        label={props.label ?? 'In flight'}
+        name={props.name}
+      >
         <ul class="flex flex-col gap-0.5">
           <For each={props.ids}>
             {(id) => (
@@ -422,7 +552,7 @@ export function InFlight(props: {
   )
 }
 
-const kinds = ['decision', 'fact', 'lesson'] as const
+const kinds = ['decision', 'fact', 'lesson', 'archive'] as const
 
 export function useMemorySummary(id: () => ConversationId) {
   const tally = useDocOf(id, TallyDoc)

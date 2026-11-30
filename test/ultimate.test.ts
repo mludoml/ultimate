@@ -41,7 +41,7 @@ async function fixture(onRequest?: (text: string, home: string) => Promise<void>
   const home = await temp('ultimate-agent-')
   homes.push(home)
   const root = await sourceCopy(home)
-  // The repository's coordinator overlay pins a Claude Code model no test can run; tests pin their own.
+  // The repository's coordinator overlay pins a Claude Code model no test can run and appends its own rules; tests write their own.
   await rm(join(root, '.ultimate/agents/coordinator.md'))
   await mkdir(join(home, '.ultimate/agents'), { recursive: true })
   await writeFile(
@@ -183,7 +183,7 @@ it('has no lineage action that starts a branch without routing its answer', asyn
   const result = (await entries(f.server, ultimate)).findLast(
     (entry) => entry.kind === 'pi.tool-result',
   )!
-  expect(JSON.stringify(result.model)).toContain('Unknown extension action: lineage/branch')
+  expect(JSON.stringify(result.model)).toContain('Unknown action lineage/branch')
   expect(
     (await entries(f.server, ROOT_CONVERSATION_ID)).some((entry) =>
       JSON.stringify(entry).includes('Via action'),
@@ -316,12 +316,13 @@ it('starts a lineage branch with a message input and caller attribution, returns
       (m) =>
         m.from === branch &&
         m.to === ultimate &&
-        m.text === `Tool result: Branch #${sameTree.to} started; message ${sameTree.id} sent.`,
+        m.text ===
+          `Tool result: Branch #${sameTree.to} · Same tree started; message ${sameTree.id} sent.`,
     ),
   )
   await until(async () =>
     (await entries(f.server, ultimate)).some((entry) =>
-      JSON.stringify(entry).includes(`Branch #${sameTree.to} started`),
+      JSON.stringify(entry).includes(`Branch #${sameTree.to} · Same tree started`),
     ),
   )
   await f.server.harness.commit(async (tx) => {
@@ -523,10 +524,17 @@ it('keeps a model whose login check is pending or failed, and never trades a sub
     (tx) => configure(tx, dice, { model: { provider: 'openrouter', modelId: dead } }),
     context,
   )
-  const check = vi.spyOn(runtime, 'checkAuth').mockResolvedValueOnce({ type: 'api_key' })
-  await ask(f.server, dice, 'pending')
-  check.mockRejectedValueOnce(new Error('claude auth status timed out'))
+  const check = vi
+    .spyOn(runtime, 'checkAuth')
+    .mockRejectedValue(new Error('claude auth status timed out'))
   await ask(f.server, dice, 'failed')
+  // Checked once, off the commit line; the placement keeps the model without checking again.
+  expect(check).toHaveBeenCalledTimes(1)
+  // A failed check is inconclusive and kept only for that input: the next input checks again.
+  check.mockClear()
+  check.mockResolvedValue({ type: 'api_key' })
+  await ask(f.server, dice, 'pending')
+  expect(check).toHaveBeenCalledTimes(1)
   expect(await model()).toEqual({ provider: 'openrouter', modelId: dead })
   expect(await fallbacks()).toEqual([])
   check.mockRestore()

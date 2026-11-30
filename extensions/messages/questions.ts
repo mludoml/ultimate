@@ -2,8 +2,8 @@ import { arr, bool, int, obj, opt, str } from '@earendil-works/pi-schema'
 import { strEnum } from '../../lib/schema.ts'
 import { ROOT_CONVERSATION_ID } from '@earendil-works/pi-durable'
 import type { ConversationId, Tx } from '@earendil-works/pi-durable'
-import { formatAgo } from '../../lib/format.ts'
-import { openQuestion } from '../../lib/message-state.ts'
+import { formatAgo } from '../../lib/format.shared.ts'
+import { openQuestion } from '../../lib/message-state.shared.ts'
 import { Messages } from './api.ts'
 import { Standing } from '../subagents/api.ts'
 import type { Message } from './api.ts'
@@ -38,7 +38,7 @@ export const questionsParameter = arr(
   }),
   {
     description:
-      'With to: user, the decisions the message asks, shown as its answer card: choice (one option), multi (any), confirm (yes/no), text (typed), scale (min–max with end labels). The card adds "Something else…" and a note field itself.',
+      'The decisions you ask, shown as the answer card: choice (one option), multi (any), confirm (yes/no), text (typed), scale (min–max with end labels). The card adds "Something else…" and a note field itself.',
   },
 )
 

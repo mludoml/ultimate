@@ -15,8 +15,8 @@ import {
 } from '@/sdk/solid'
 import { ConversationRef } from '../conversations/ui.solid.tsx'
 import { StandingAction } from '../subagents/refs.ts'
-import { SELECTED, SURFACE, UNLOADED, amber, keyOf } from './items.ts'
-import type { Anchor, Answered, Selection } from './items.ts'
+import { SELECTED, SURFACE, UNLOADED, amber, keyOf } from './items.web.ts'
+import type { Anchor, Answered, Selection } from './items.web.ts'
 
 async function backToUltimate(source: string) {
   const id = await api.action(StandingAction, { name: 'ultimate' })
@@ -80,6 +80,12 @@ export function Badge(props: { count: number }) {
       <span class={cn('font-mono text-[11px]', amber)}>{props.count}</span>
     </Show>
   )
+}
+
+export function showOnAppIcon(count: number) {
+  if (!('setAppBadge' in navigator)) return
+  const shown = count > 0 ? navigator.setAppBadge(count) : navigator.clearAppBadge()
+  shown.catch((error: unknown) => console.warn('App badge', error))
 }
 
 export function SidebarRow(props: { count: number; oldest?: number; active: boolean }) {

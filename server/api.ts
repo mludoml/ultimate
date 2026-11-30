@@ -1,6 +1,7 @@
-import { parseConversationId, parseEntryId, offsetEntryId } from '../lib/ids.ts'
+import { parseConversationId, parseEntryId, offsetEntryId } from '../lib/ids.shared.ts'
 import type {
   ConversationId,
+  ConversationDocToken,
   Cursor,
   DocumentWatch,
   JsonObject,
@@ -9,7 +10,7 @@ import type {
 } from '@earendil-works/pi-durable'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { onCommit } from '../lib/commits.ts'
-import { inProcess } from '../lib/errors.ts'
+import { inProcess } from '../lib/errors.shared.ts'
 import type {
   ServerEvents,
   ConversationSummary,
@@ -35,7 +36,6 @@ import type { Extensions } from './extensions.ts'
 import { context } from './harness.ts'
 import type { OpenHost, PreparedHost } from './harness.ts'
 import type { createSystem } from './system.ts'
-import { requestSwap } from './supervisor-protocol.ts'
 import { UiState, UiWriters } from '../shared/ui-state.ts'
 import type { JsonValue } from '@earendil-works/chord/json'
 import { diffRevisions } from '@earendil-works/chord/delta'
@@ -43,11 +43,13 @@ import { clampThinkingLevel, getSupportedThinkingLevels } from '@earendil-works/
 import { Metadata } from './metadata.ts'
 import { EVENT_LOG_LABEL, emit, uiChange } from './events.ts'
 import { ChangedEvent, UserInputEvent } from '../shared/events.ts'
-import { admit, deviceOf, sourceOf } from './request-security.ts'
+import type { Device } from '../shared/events.ts'
+import { admit, deviceOf, sourceOf, writerDevice } from './request-security.ts'
 import type { Access } from './request-security.ts'
+import type { Viewers } from './viewers.ts'
 import { conversationIndex } from './project.ts'
 import { shortTitle } from '../lib/title.ts'
-import { batch, every } from '../lib/timers.ts'
+import { batch, every } from '../lib/timers.shared.ts'
 
 class HttpError extends Error {
   status: number
@@ -96,7 +98,7 @@ function text(value: unknown, name: string): string {
   return value
 }
 const validUiKey = (key: unknown): key is string =>
-  typeof key === 'string' && key.length <= 200 && /^[A-Za-z0-9_.:-]+$/.test(key)
+  typeof key === 'string' && key.length <= 200 && /^[A-Za-z0-9_.:@+-]+$/.test(key)
 function uiOps(ops: unknown): UiOp[] {
   if (!Array.isArray(ops)) throw new HttpError(400, 'Invalid UI update')
   return ops.map((op: unknown) => {
@@ -125,6 +127,7 @@ type StreamUniqueSubscriptionId = number
 
 interface Connection {
   send: ReturnType<typeof eventStream>['send']
+  device: Device
   subscriptions: Map<StreamUniqueSubscriptionId, () => Promise<void>>
   queue: Promise<void>
   ended: boolean
@@ -216,9 +219,10 @@ async function runAction(
     ...(id === undefined ? {} : { conversation: id }),
   })
   if (!extensions.action(name, key)) {
-    const current = publish({ error: 'Unknown extension action', status: 404 })
+    const error = extensions.actionError(name, key)
+    const current = publish({ error, status: 404 })
     reply(response, 404, {
-      error: 'Unknown extension action',
+      error,
       rev,
       ...(current ? {} : { superseded: true }),
     })
@@ -237,7 +241,7 @@ async function runAction(
       controller.signal,
       id === undefined ? undefined : parseConversationId(id),
       'ui',
-      deviceOf(request.headers),
+      writerDevice(request.headers),
       sourceOf(request.headers),
     )
     const current = publish({ result: result ?? null })
@@ -268,6 +272,7 @@ export async function createApi(
   system: Awaited<ReturnType<typeof createSystem>>,
   extensions: Extensions,
   access: Access,
+  viewers: Viewers,
   pageConnected: () => void,
 ) {
   const { harness, root } = opened
@@ -275,7 +280,7 @@ export async function createApi(
   const connections = new Map<string, Connection>()
   const reads = createReads(async (spec, signal) => {
     if (!extensions.action(spec.extension, spec.action))
-      throw new HttpError(404, 'Unknown extension action')
+      throw new HttpError(404, extensions.actionError(spec.extension, spec.action))
     return await extensions.invoke(
       spec.extension,
       spec.action,
@@ -283,6 +288,8 @@ export async function createApi(
       signal,
       spec.conversation === undefined ? undefined : parseConversationId(spec.conversation),
       'ui',
+      undefined,
+      { source: 'app' },
     )
   })
   let onGraph = () => {}
@@ -343,8 +350,10 @@ export async function createApi(
         id: record.id,
         ...(record.owner ? { parentConversationId: record.owner.conversationId } : {}),
         ...(!record.owner && record.parent ? { branchOf: record.parent } : {}),
+        ...(record.parent ? { forkOf: record.parent } : {}),
         ...(record.owner ? { ownerTaskId: record.owner.taskId } : {}),
         ...(metadata?.label ? { label: metadata.label } : {}),
+        ...(metadata?.external ? { external: metadata.external } : {}),
         ...(title ? { title } : {}),
         cwd: agent.cwd,
         ...(metadata?.inputAt === undefined ? {} : { inputAt: metadata.inputAt }),
@@ -412,8 +421,10 @@ export async function createApi(
     const ui = await harness.watchDoc(UiState, root.id, context)
     const sse = eventStream(response)
     const id = crypto.randomUUID()
+    const device = deviceOf(request.headers)
     const connection: Connection = {
       send: sse.send,
+      device,
       subscriptions: new Map(),
       queue: Promise.resolve(),
       ended: false,
@@ -421,7 +432,9 @@ export async function createApi(
     connections.set(id, connection)
     pageConnected()
     const { send } = sse
-    send('stream', { id })
+    const { login } = device
+    send('stream', { id, ...(login ? { login } : {}) })
+    sendViewer(connection)
     send('system', system.current())
     send('conversations', summaries)
     send('ui', { value: ui!.value })
@@ -460,9 +473,21 @@ export async function createApi(
     const conversation = await harness.conversation(id, context)
     if (!conversation) throw new HttpError(404, 'Unknown conversation')
     const docs: { kind: string; watch: DocumentWatch<JsonObject> }[] = []
+    const absent = new Map<string, ConversationDocToken<JsonObject>>()
+    const created = new Set<string>()
     const unknown: string[] = []
     const watches: { stop(): Promise<unknown> }[] = []
+    let delivered = false
+    let stopped = false
+    const stopNoticingCreations = onCommit(harness, (publication) => {
+      for (const change of publication.changes)
+        if (change.type === 'document' && change.kind === 'change' && change.conversationId === id)
+          created.add(change.record.kind)
+      if (delivered && created.size) queueMicrotask(followCreatedDocs)
+    })
     const stop = async () => {
+      stopped = true
+      stopNoticingCreations()
       await Promise.all(watches.map((watch) => watch.stop()))
     }
     let live: Awaited<ReturnType<typeof conversation.watch>> | undefined
@@ -473,18 +498,13 @@ export async function createApi(
           unknown.push(kind)
           continue
         }
-        let watch = await harness.watchDoc(token, id, context)
-        if (!watch) {
-          await conversation.commit(async (tx) => {
-            await tx.doc(token, id)
-          }, context)
-          watch = await harness.watchDoc(token, id, context)
-        }
+        const watch = await harness.watchDoc(token, id, context)
         if (watch) {
           docs.push({ kind, watch })
           watches.push(watch)
-        }
+        } else absent.set(kind, token)
       }
+      if (!absent.size) stopNoticingCreations()
       if (withView) {
         live = await conversation.watch(context, { min: liveViewMinimumEntries })
         watches.push(live)
@@ -512,15 +532,48 @@ export async function createApi(
           if (call.kind === 'value') send('ops', call.ops)
         })
       }
-      for (const doc of docs) {
-        send('doc', { kind: doc.kind, value: doc.watch.value })
-        doc.watch.start(async (call) => {
-          if (call.kind === 'value') send('docOps', { kind: doc.kind, ops: call.ops })
-        })
+      for (const doc of docs) follow(doc.kind, doc.watch)
+      for (const [kind, token] of absent) send('doc', { kind, value: token.definition.initial() })
+    }
+    function follow(kind: string, watch: DocumentWatch<JsonObject>) {
+      send('doc', { kind, value: watch.value })
+      watch.start(async (call) => {
+        if (call.kind === 'value') send('docOps', { kind, ops: call.ops })
+      })
+    }
+    function followCreatedDocs() {
+      if (stopped) return
+      for (const kind of created) {
+        const token = absent.get(kind)
+        if (!token) continue
+        absent.delete(kind)
+        inProcess(
+          'a document watch belongs to this event stream',
+          harness
+            .watchDoc(token, id, context)
+            .then(async (watch) => {
+              if (!watch) absent.set(kind, token)
+              else if (stopped) await watch.stop()
+              else {
+                watches.push(watch)
+                follow(kind, watch)
+              }
+              if (!absent.size) stopNoticingCreations()
+            })
+            .catch((error: unknown) =>
+              connection.send('notice', {
+                level: 'error',
+                message: `Could not watch ${kind}: ${String(error)}`,
+              }),
+            ),
+        )
       }
+      created.clear()
     }
     try {
       deliverSnapshotsThenOps()
+      delivered = true
+      followCreatedDocs()
     } catch (error) {
       connection.subscriptions.delete(streamUniqueId)
       await stop()
@@ -544,6 +597,10 @@ export async function createApi(
     const stop = reads.subscribe(spec, againAfterMs, send)
     connection.subscriptions.set(streamUniqueId, async () => stop())
   }
+  function sendViewer(connection: Connection) {
+    const viewer = viewers.of(connection.device)
+    connection.send('viewer', viewer === undefined ? {} : { viewer })
+  }
   function conversationParam(value: unknown) {
     const id = value === undefined ? root.id : Number(value)
     if (!Number.isSafeInteger(id) || id < 1) throw new HttpError(400, 'Invalid conversation id')
@@ -554,6 +611,9 @@ export async function createApi(
       return summaries
     },
     pages: () => connections.size,
+    viewersChanged() {
+      for (const connection of connections.values()) sendViewer(connection)
+    },
     reads: () => reads.size(),
     async handle(request: IncomingMessage, response: ServerResponse) {
       const url = new URL(request.url ?? '/', 'http://localhost')
@@ -749,9 +809,9 @@ export async function createApi(
         if (url.pathname === '/api/restart') {
           const error =
             (await extensions.restartRefusal()) ??
-            (await requestSwap(async (generation) => {
+            (await host.restart(async (generation) => {
               json(202, { ok: true, generation })
-            }, host.build()))
+            }))
           if (!response.writableEnded) json(500, { ok: false, error })
           return true
         }
@@ -848,8 +908,17 @@ export async function createApi(
                     ...blocks,
                   ]
                 : expanded
+              const device = writerDevice(request.headers)
               const submission = await conversation.submit(
-                { type: 'input', content, whenBusy: data.whenBusy },
+                {
+                  type: 'input',
+                  content,
+                  whenBusy: data.whenBusy,
+                  // Pi upstream: @earendil-works/pi-durable@1.7.0 — patched to let a `pi.user` input entry carry data.
+                  ...(device.login
+                    ? { entry: { kind: 'pi.user', data: { login: device.login } } }
+                    : {}),
+                },
                 context,
               )
               const inputAlreadyCommitted = await submission.status(context)
@@ -867,7 +936,7 @@ export async function createApi(
                       ? { submission: submission.id }
                       : { entry: inputAlreadyCommitted.entry }),
                     length,
-                    ...deviceOf(request.headers),
+                    ...device,
                   }),
                 context,
               )
@@ -894,6 +963,8 @@ export async function createApi(
               break
             }
             case 'configure': {
+              if ((await harness.snapshot(Metadata, conversation.id, context))?.external)
+                throw new HttpError(409, 'Set the model through Antigravity’s ACP controls')
               const configure: ConfigureRequest = {}
               if (data.model !== undefined) {
                 if (!data.model || typeof data.model !== 'object')
@@ -935,6 +1006,8 @@ export async function createApi(
               break
             }
             case 'compact':
+              if ((await harness.snapshot(Metadata, conversation.id, context))?.external)
+                throw new HttpError(409, 'ACP conversations cannot be compacted')
               if (data.instructions !== undefined && typeof data.instructions !== 'string')
                 throw new HttpError(400, 'Invalid instructions')
               json(202, {

@@ -28,8 +28,8 @@ import type { ActionRef, DocRef } from '../../../shared/extension-api.ts'
 import { docRef } from '../../../shared/extension-api.ts'
 import { EVENT_FEED } from '../../../shared/events.ts'
 import type { EventData, EventRecord, EventToken } from '../../../shared/events.ts'
-import { deadline, every } from '../../../lib/timers.ts'
-import type { Cancel } from '../../../lib/timers.ts'
+import { deadline, every } from '../../../lib/timers.shared.ts'
+import type { Cancel } from '../../../lib/timers.shared.ts'
 import { actions, allCommands, regionKeys, regionOpenOn, shellKeys } from './actions.ts'
 import type { Region } from './actions.ts'
 import type { CommandItem, ExtensionRecord } from './registry.ts'
@@ -53,9 +53,19 @@ import type { TranscriptFrame } from './transcript-frame.ts'
 import { subscribeViewport, viewport } from './viewport.ts'
 import type { Viewport } from './viewport.ts'
 
-export { api, bundle, switched } from './client.ts'
-/** This page's ui-sdk agent bridge (`snapshot`, `query`, `act`), to run an agent's UI steps on the user's own page. */
-export const pageAgent = () => uiAgent.bridge()
+export { api, bundle, holdReload, switched } from './client.ts'
+/**
+ * This page's ui-sdk agent bridge (`snapshot`, `query`), with the `act` the browser tool's `ui` steps use, so a label
+ * that exactly names one control acts on it: to run an agent's UI steps on the user's own page.
+ */
+export const pageAgent = () => {
+  const bridge = uiAgent.bridge()
+  return {
+    snapshot: () => bridge.snapshot(),
+    query: bridge.query,
+    act: uiAgent.act,
+  }
+}
 /** The page's event bus: `events.emit('secrets:open', { name })`; subscribe for a component's life with `useEvent`. */
 export { events } from './events.ts'
 /**
@@ -81,6 +91,14 @@ export {
   shortenPath,
 } from './format.ts'
 export { chordOf, formatKeys, isMac } from './keys.ts'
+export {
+  holdEscape,
+  listShortcuts,
+  onShortcutsChanged,
+  registerShortcut,
+  sameKeys,
+  useShortcut,
+} from './shortcuts.ts'
 /** Whether the device types on a touch keyboard, which focusing an input would slide up over the page. */
 export { touchKeyboard } from './viewport.ts'
 /** The installed link, inline-code and code-block renderers of Markdown, in discovery order (`useExtensions()` records). */
@@ -113,6 +131,11 @@ export type {
   UltimateContext,
   WebExtension,
   ComposerTarget,
+  DictationSink,
+  DictationTake,
+  PromptBoxProps,
+  PromptInput,
+  UploadSource,
   SolidComposerProps,
   SolidInboxProps,
   SolidEntryProps,
@@ -121,17 +144,24 @@ export type {
 } from './types.ts'
 /**
  * The points the core reads: a run's start, the parked runs, a message's reference, the upload target, the empty
- * transcript, the composer's placeholder, a conversation's kind and where an error card sends its report.
+ * transcript, the transcript's marks, the composer's placeholder and talk shortcut, a conversation's kind, a final answer's speaker and where
+ * an error card sends its report.
  */
 export {
+  AnswerSpeaker,
   ComposerPlaceholder,
   ConversationKind,
+  Dictation,
+  DictationShortcut,
   EmptyTranscript,
   ErrorReport,
   FileUpload,
   MessageReference,
   ParkedRuns,
+  PromptRecorder,
   RunStart,
+  TranscriptMark,
+  TranscriptMarks,
 } from './types.ts'
 /** Whether `region` overlays the page on `viewport` (a phone's sidebar, a phone's or tablet's panel) instead of docking. */
 export { overlays } from './viewport.ts'
@@ -139,7 +169,7 @@ export { overlays } from './viewport.ts'
 export { covered } from './resume.ts'
 /** A transcript's shared frame: its entries and scroll elements, for the contributions it renders. */
 export { createTranscriptFrame } from './transcript-frame.ts'
-export { keepLast } from '../../../lib/errors.ts'
+export { keepLast } from '../../../lib/errors.shared.ts'
 export { cn } from 'cn'
 /** The transcript's and composer's reading column classes, for a card that sits in that column. */
 export { column } from '../app/layout.ts'
@@ -214,7 +244,12 @@ function createReplica() {
     watch(target: Target, kind: string) {
       const release = target === 'shown' ? store.watchDoc(kind) : store.watchDocOf(target, kind)
       const key = replicaKey(target, kind)
-      const reader = watched.get(key) ?? { target, kind, readers: 0, seen: undefined }
+      const reader = watched.get(key) ?? {
+        target,
+        kind,
+        readers: 0,
+        seen: undefined,
+      }
       if (reader.readers++ === 0) {
         watched.set(key, reader)
         reader.seen = immutableDoc(store.getState(), target, kind)
@@ -305,6 +340,15 @@ export function useExtensionUiState<T extends JsonValue>(key: string, initial: T
 }
 
 /**
+ * Keeps each UI state key apart per person, like the shell's navigation: state of a view one person moves (a dock
+ * opened, a row selected) that must not move another person's screen. Call it once at module level, before any
+ * component reads the keys; `useUiState` then reads and writes the person's own copy.
+ */
+export function perViewerUiState(...keys: string[]) {
+  for (const key of keys) uiState.perViewer(key)
+}
+
+/**
  * Options of `useAction`: `on` is an accessor that triggers another call when its value changes (compared as JSON), and
  * `conversation` the one to call it on instead of the scoped or shown one, such as `ROOT` for state that lives there.
  * `every` polls in ms: a number, or a function of the latest answer returning one (undefined stops polling).
@@ -319,20 +363,28 @@ export type UseActionOptions<T = unknown> = {
 
 /**
  * Calls the server action `ref` with `args`, sharing the result across readers of the same action, args and
- * conversation. Refetches on mount, when `on()` changes, at the `every` interval, on focus with `focus`, and after a
+ * conversation. `args` may be an accessor: the read follows its value. Refetches on mount, when `on()` changes, at the `every` interval, on focus with `focus`, and after a
  * restart. Read `data`, `error` and `loading` through their accessors, or call `refetch()` directly.
  */
 export function useAction<Args, T>(
   ref: ActionRef<Args, T>,
-  ...[args, options = {}]: ActionArgs<Args, UseActionOptions<T>>
+  ...[args, options = {}]: ActionArgs<Args | Accessor<Args>, UseActionOptions<T>>
 ) {
   const { state } = shared()
   const scope = useContext(ConversationScope)
   const scoped = options.conversation ?? scope
   const read = createMemo(() => {
-    const { view, requested } = state()
-    const conversation = scoped ?? view?.conversation.id ?? requested ?? ROOT
-    return reads.get(ref.extension, ref.name, args, conversation)
+    let conversation = scoped
+    if (conversation == null) {
+      const { view, requested } = state()
+      conversation = view?.conversation.id ?? requested ?? ROOT
+    }
+    return reads.get(
+      ref.extension,
+      ref.name,
+      typeof args === 'function' ? (args as Accessor<Args>)() : args,
+      conversation,
+    )
   })
   const [current, setCurrent] = createSignal<ReadState>(() => read().get())
   const interval = createMemo(() =>
@@ -396,6 +448,8 @@ const selected =
 export function useStore<T>(select: (state: State) => T): Accessor<T> {
   return selected(select)()
 }
+export const dismissMissingConversation = (id: ConversationId) =>
+  store.dismissMissingConversation(id)
 /** Stream state: connecting, open, or reconnecting. */
 export const useConnection = selected((state) => state.connection)
 /** Build identity, machine, process, persistence, code, extensions, skills, context files. */
@@ -438,6 +492,12 @@ export const useExtensions = once((): Accessor<readonly ExtensionRecord[]> => {
   return records
 })
 
+/** Whether extension `name` is on in this page: what an extension that `wants` another shows only while it is. */
+export function useEnabled(name: string): Accessor<boolean> {
+  const records = useExtensions()
+  return () => records().some((record) => record.name === name)
+}
+
 /**
  * Page extension readiness: `ready`, `timedOut`, and the names that `failed` or are still `pending`.
  */
@@ -466,10 +526,13 @@ export const { switchConversation, showSurface, runCommand, openPanel, closePane
 export { uncoveredComposer } from './actions.ts'
 /**
  * `fillComposer(id, text)` replaces conversation `id`'s composer draft, `insertIntoComposer(id, text)` inserts at its
- * cursor. `composerImages(id)` reads the images pasted into its composer, and `clear()` removes them once sent unless
- * they changed meanwhile.
+ * cursor. `composerDraft(id)` reads the text, images and number of attached files in its composer (`id` may be a `ComposerTarget`'s `draft` key),
+ * and `attachments`, the prompt lines of the files that finished uploading;
+ * `reserve()` marks the draft as being sent, which locks the box and Enter (undefined when a send already holds it),
+ * and returns `release(sent)`: `'all'` or `'attachments'` removes the images and finished files that were sent (and with
+ * `'all'` the text) unless they changed meanwhile, nothing keeps it; `subscribe(listener)` hears every change to that draft.
  */
-export { composerImages, fillComposer, insertIntoComposer } from '../app/drafts.ts'
+export { composerDraft, fillComposer, insertIntoComposer } from '../app/drafts.ts'
 
 /** The conversation `ConversationScope` gives, or the shown one once known. */
 export function useConversationId(): Accessor<ConversationId | undefined> {
@@ -687,7 +750,11 @@ export function useRestart(timeoutMs = 120_000) {
   const connection = useConnection()
   const [state, setState] = createSignal<RestartPhase>({ phase: 'idle' })
   createEffect(
-    () => ({ current: state(), system: system(), open: connection().status === 'open' }),
+    () => ({
+      current: state(),
+      system: system(),
+      open: connection().status === 'open',
+    }),
     ({ current, system: info, open }) => {
       const next = restartPhase(current, info, open)
       if (next !== current) setState(next)

@@ -20,7 +20,7 @@ import {
   type EntryRecord,
 } from '@/sdk/solid'
 import { ConversationRef } from '../conversations/ui.solid.tsx'
-import { GoalStartedEntry, GoalReportEntry } from './entries.ts'
+import { GoalStartedEntry, GoalReportEntry } from './entries.shared.ts'
 import { EndAction, GoalDoc, ImagesAction } from './refs.ts'
 import type { Criterion, Decision, Goal } from './refs.ts'
 
@@ -145,18 +145,9 @@ function Criteria(props: { items: Goal['criteria'] }) {
 }
 
 function Screenshots(props: { goal: number; entry: EntryId; label: string }) {
-  const { data } = useAction(
-    ImagesAction,
-    {
-      get goal() {
-        return props.goal
-      },
-      get entry() {
-        return props.entry
-      },
-    },
-    { conversation: ROOT },
-  )
+  const { data } = useAction(ImagesAction, () => ({ goal: props.goal, entry: props.entry }), {
+    conversation: ROOT,
+  })
   return (
     <Show when={data()?.length}>
       <div class="flex flex-wrap gap-2 pt-1">

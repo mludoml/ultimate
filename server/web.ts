@@ -1,13 +1,13 @@
 import { createReadStream } from 'node:fs'
 import { mkdir, readdir, readFile, realpath, rename, rm, stat } from 'node:fs/promises'
 import type { IncomingMessage, ServerResponse } from 'node:http'
-import { extname, join, relative, resolve, sep } from 'node:path'
+import { basename, extname, join, relative, resolve, sep } from 'node:path'
 import { inExtensionTests } from '../shared/extension-api.ts'
 import { fileURLToPath } from 'node:url'
 import { createHash } from 'node:crypto'
 import { exec } from '../lib/exec.ts'
-import { inProcess, ignoring, isMissing } from '../lib/errors.ts'
-import { debounce } from '../lib/timers.ts'
+import { inProcess, ignoring, isMissing } from '../lib/errors.shared.ts'
+import { debounce } from '../lib/timers.shared.ts'
 import { writeTextAtomically } from '../lib/json-file.ts'
 import { discoverExtensions, webFacet } from '../lib/discovery.ts'
 import { discoveryRoots } from '../lib/project-paths.ts'
@@ -81,6 +81,7 @@ export async function createWeb(options: {
   home: string
   watch: Watch
   before: () => Promise<unknown>
+  held: () => boolean
   pages: () => number
   changed: () => void
   notice: (message: string) => void
@@ -110,6 +111,7 @@ export async function createWeb(options: {
   let brokenRoots = manifest?.broken ?? []
   const retired = new Map(Object.entries(manifest?.retired ?? {}))
   let stale = !manifest || !(await fresh(manifest))
+  let servableWhileStale = !stale
   let identity = await appIdentity(projectRoot, userHome)
   let building: Promise<void> | undefined
   let changedFiles: string[] = []
@@ -137,7 +139,9 @@ export async function createWeb(options: {
   async function settingsChanged(file: string) {
     try {
       identity = await appIdentity(projectRoot, userHome)
-      if (!manifest || !(await builtWithCurrentSettings(manifest))) touched(file)
+      if (manifest && (await builtWithCurrentSettings(manifest))) return
+      servableWhileStale = false
+      touched(file)
     } catch (error) {
       options.notice(`${file} could not be read: ${String(error)}`)
     }
@@ -179,19 +183,25 @@ export async function createWeb(options: {
     const facets = await webFacets(ultimateRoot, projectRoot, userHome)
     const targets = await discoverExtensions(ultimateRoot, projectRoot, userHome)
     const outDir = join(folder, 'next')
+    const resultFile = join(folder, '.build-result.json')
     const broken: Record<string, string> = {}
     const brokenFolders: string[] = []
     let result: WebBuildResult
     for (;;) {
+      if (options.held()) {
+        stale = true
+        return
+      }
       const request: WebBuildRequest = {
         ultimateRoot,
         projectRoot,
         userHome,
         outDir,
+        resultFile,
         cacheDir: join(options.home, 'vite'),
         broken,
       }
-      const { stdout } = await exec(
+      await exec(
         process.execPath,
         [fileURLToPath(new URL('./web-build.ts', import.meta.url)), JSON.stringify(request)],
         {
@@ -201,7 +211,8 @@ export async function createWeb(options: {
           signal: closing.signal,
         },
       )
-      result = JSON.parse(stdout.trim().split('\n').at(-1)!) as WebBuildResult
+      result = JSON.parse(await readFile(resultFile, 'utf8')) as WebBuildResult
+      await rm(resultFile)
       if ('inputs' in result) break
       const file = result.error.file
       const facet =
@@ -251,6 +262,10 @@ export async function createWeb(options: {
       broken: brokenFolders,
       retired: {},
     }
+    if (options.held()) {
+      stale = true
+      return
+    }
     const switched = manifest?.id !== id
     if (manifest && switched) retired.set(manifest.id, Date.now())
     retired.delete(id)
@@ -262,9 +277,9 @@ export async function createWeb(options: {
     identity = await appIdentity(projectRoot, userHome)
     inputs = new Set(next.inputs)
     brokenRoots = next.broken
+    servableWhileStale = await builtWithCurrentSettings(next)
     const staleOnPublish =
-      (await savedSince(result.inputs, buildStartedEpochMs)) ||
-      !(await builtWithCurrentSettings(next))
+      (await savedSince(result.inputs, buildStartedEpochMs)) || !servableWhileStale
     if (staleOnPublish) stale = true
     for (const name of await readdir(folder))
       if (name !== id && !name.startsWith('.') && name !== 'manifest.json' && !retired.has(name))
@@ -272,11 +287,13 @@ export async function createWeb(options: {
   }
 
   function buildUntilFreshSerially() {
+    if (options.held()) return building
     building ??= (async () => {
       try {
         await mkdir(folder, { recursive: true })
         while (stale && !closing.signal.aborted) {
           await options.before()
+          if (options.held()) break
           stale = false
           changedFiles = [...pending]
           pending = new Set()
@@ -313,6 +330,8 @@ export async function createWeb(options: {
     if (settings.includes(file)) return settingsSaved(file)
     if (file.includes(`${sep}node_modules${sep}`) || tests(file)) return
     if (inside(file, webRoot) || always.includes(file) || inputs.has(file)) return touched(file)
+    if (basename(file) === 'api.ts' && roots.some((root) => inside(file, root)))
+      inProcess('a changed api.ts may change which facets the bundle holds', settingsChanged(file))
     if (roots.some((root) => inside(file, root)))
       inProcess(
         'the web file watcher belongs to this process',
@@ -363,6 +382,7 @@ export async function createWeb(options: {
       ...(failed ? { error: failed } : {}),
     }),
     facets: () => webFacets(ultimateRoot, projectRoot, userHome),
+    settled: () => building,
     pageConnected() {
       if (manifest && stale) scheduleUpdate()
     },
@@ -371,8 +391,19 @@ export async function createWeb(options: {
       if (options.pages() > 0 || building) await buildUntilFreshSerially()
     },
     async handle(request: IncomingMessage, response: ServerResponse) {
-      if (stale || !manifest) await buildUntilFreshSerially()
+      if (!manifest && !building) stale = true
+      if (!manifest || !servableWhileStale) await buildUntilFreshSerially()
+      else if (stale)
+        inProcess(
+          'a stale bundle is found stale again on the next request',
+          Promise.resolve(buildUntilFreshSerially()),
+        )
       const bundleForEntireRequest = manifest
+      if (!bundleForEntireRequest && options.held()) {
+        response.writeHead(503, { 'Content-Type': 'text/plain; charset=utf-8', 'Retry-After': '5' })
+        response.end('Ultimate is restarting onto a new core; reload in a moment.')
+        return
+      }
       if (!bundleForEntireRequest) {
         response.writeHead(500, { 'Content-Type': 'text/plain; charset=utf-8' })
         response.end('The web UI did not build; the notices name the error.')

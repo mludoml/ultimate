@@ -10,6 +10,7 @@ export type Workspace = {
   state: 'preparing' | 'ready' | 'failed' | 'removed'
   error?: string
   landed?: string
+  landedOpen?: { submission: string; escalated?: true }
 }
 type SubmitTimeEntryId = EntryId
 type SubmitTimeSubject = ConversationSubject
@@ -65,6 +66,7 @@ export type LanderOutcome = {
   weight?: Weight
   pushed?: PushedRemoteBranch
   needsRestart?: boolean
+  restartsItself?: boolean
   reason?: string
   output?: OutputTail
   hint?: string

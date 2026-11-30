@@ -12,9 +12,21 @@ extension: consumers `need` it. `want` is for optional extensions' services and 
 extension fills. `test/e2e/disable-each.test.ts` boots with each optional extension disabled in turn and expects a
 clean catalogue.
 
+An optional extension that runs another optional extension's browser code (its `ui.solid.tsx` or `refs.ts`)
+declares it in its `api.ts`, documented like any contract:
+
+- `export const requires = ['dictation', 'read-aloud', 'page-agent']` when it cannot work without them. Discovery then keeps it off
+  while one is off, with the diagnostic `side-chat stays off: it requires dictation, which is off`, and the
+  Extensions panel shows what it requires.
+- `export const wants = ['inbox']` when it works without it: it hides what needs it while `useEnabled(name)` (from
+  `@/sdk/solid`) says it is off.
+
+Lint's `declared-requires` fails on an undeclared one: without it, the other's browser code runs while its server is
+off, and the feature half-works with no word why.
+
 Today's core tier: agent, prompt, coding-tools, entries, conversations, models, documents, notices, secrets, theme,
-workspaces, subagents, lineage, messages, automations, onboarding (the first run and @ultimate's setup cards need it)
-and sidebar.
+workspaces, subagents, lineage, messages, automations, manager (the Extensions panel, the only way to turn an
+extension back on), onboarding (the first run and @ultimate's setup cards need it) and sidebar.
 
 Dependencies point one way. A core-tier extension imports (runtime or type), needs and wants only core-tier
 extensions; lint's `core-tier-deps` enforces the imports, and the catalogue has no cycles. `pnpm deps`
@@ -32,7 +44,7 @@ extension depending on an optional one. The core layers, lowest first, each depe
 6. lineage: roots, branches, tallies, notes.
 7. messages: delivery and the `branch` tool.
 8. automations: schedules, scripts, events and context triggers that wake conversations.
-9. onboarding and agent.
+9. manager: the Extensions panel and the project decision; then onboarding, which uses it, and agent.
 10. sidebar: the sidebar and the @ultimate button, the UI that brings the core together.
 
 Where a lower extension needs something a higher one knows, it declares the contract and the higher one fills it:

@@ -4,7 +4,7 @@ import { homedir } from 'node:os'
 import { basename, dirname, join, resolve } from 'node:path'
 import { ProjectTrustStore } from '@earendil-works/pi-coding-agent'
 import type { JsonObject } from '@earendil-works/pi-durable'
-import { errnoCode, isMissing } from './errors.ts'
+import { errnoCode, isMissing } from './errors.shared.ts'
 
 export function projectDiagnostics(projectRoot: string, userHome = homedir()) {
   const { error } = readDecision(projectRoot, userHome)
@@ -57,6 +57,11 @@ export function readDecision(projectRoot: string, userHome = homedir()) {
 
 export function projectDecision(projectRoot: string, userHome = homedir()) {
   return readDecision(projectRoot, userHome).decision
+}
+
+export function projectName(projectRoot: string, settings: JsonObject) {
+  const name = typeof settings.name === 'string' ? settings.name.trim() : ''
+  return name || basename(projectRoot)
 }
 
 export function useProjectSetup(projectRoot: string, userHome?: string) {

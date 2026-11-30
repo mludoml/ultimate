@@ -16,11 +16,15 @@ wait on any other name fails at once. `{ fails: '<event>' }` marks an event that
 - `host.react(name, [Event, …], (tx, event) => …)` runs the handler once per event, oldest first: those emitted before
   it started, then each new one, serially per name (`<extension>/<name>`). The cursor advances in the handler's
   transaction, so writes through `tx` happen exactly once across crashes, reloads and failures; side effects outside
-  `tx` (files, processes, network) are at least once. A throw rolls back the handler and the cursor, records the
-  failure, and retries the event on the next matching commit or harness open. Reactors run while the harness is open
-  and stop with their facet; a reloaded facet registering the same name continues from the cursor. Pass
+  `tx` (files, processes, network) are at least once. A throw rolls back the handler and the cursor and records the
+  failure. A timer retries from the same cursor after 1 s, doubling the delay up to 30 s on repeated failures.
+  Pending events are also retried when the harness opens. Reactors stop with their facet; a reloaded facet
+  registering the same name continues from the cursor. Pass
   `{ from: 'now' }` as a fourth argument when past events must not be handled: a reactor without a cursor then starts
-  after the newest event instead of replaying the log.
+  after the newest event instead of replaying the log. `{ from: { cursorOf: '<extension>/<name>' } }` starts it where
+  that reactor's cursor is, and after the newest event when that one has none. Hand over by retiring the old name, so
+  nothing advances its cursor after the handover: `automations/triggers` and the `automations` reactors of health,
+  update and cloud all start from the retired `automations/events`, so an event it had not handled yet still fires.
 - `host.eventLog.recent({ events?, since?, before?, order?, limit })` reads the newest first (oldest first with
   `order: 'ascending'`) as plain copies, `since` and `before` exclusive event ids; `host.eventLog.reactors()`
   shows each reactor's cursor, lag and last failure. In the browser, `useEvents({ events?, limit })` from `@/sdk/solid` streams
@@ -49,19 +53,30 @@ every write from a page an agent opened being the agent's); an unchanged value a
 hover and focus are never stored, so never recorded; the System surface's UI changes tab, `extensions/ui`),
 each with the browser's `device` label and, through Tailscale Serve, the `login` and the client's tailnet `address`
 (`100.64.0.0/10` or `fd7a:115c:a1e0::/48`, for example `100.64.0.2`; any other forwarded address is dropped). UI
-action calls get the same `Device` as `ctx.device`, and `ctx.uiChanged(tx, …)` records a change with who made the
+action calls get the same `Device` as `ctx.device`, without the `login` when the page marks the call as an agent's or the app's, and `ctx.uiChanged(tx, …)` records a change with who made the
 call: `agent` for an agent's call on the server, or the page's `x-ultimate-source` header (`agent` while the page's
 agent bridge runs an `act`, `app` inside `writingAs('app', …)`, else `person`, or `agent` on a page an agent
 opened). A `/api/ui` op's own `who` overrides the header, so one page-exit request carries several writers. The page's claim is an attribution label, not a
-permission. A `beforeInput` hook gets no device: it sees only the input entry
-and runs for queued inputs too, so record the device from a UI action instead. A typed input and a review commit
+permission. Who typed an input stays with it: a
+prompt, steer or follow-up typed in the composer through Tailscale Serve is placed as a `pi.user` entry with
+`data: {login}`, an answer from a card as a `board.message` input and a dismissal as a `board.message` note, each with
+`login` in its data, and a review as `review.comments` with `login`. Input from loopback, agents (also an agent driving
+the page, `x-ultimate-source: agent`), automations, other projects, side-chat turns and ACP carries none, and no entry
+stores the address. The login is attribution, not proof: it is what Serve vouched for, and a process with local
+access to the machine is inside that trust boundary. The field is optional and open: any server extension that submits a user
+message on someone's behalf, such as a bridge from a chat app or a phone, may set `entry: {kind: 'pi.user', data:
+{login}}`, and readers treat it the same whoever wrote it; a browser cannot set it (typed input takes it only from
+Serve, and a review ignores a `login` argument). To name senders to the model, look at every entry since the
+model's last answer in a `beforeRequest` hook (the live context, as `extensions/recall/server.ts` reads it): one
+request can follow several inputs placed together and a dismissal note. `beforeInput` is the wrong place: it runs only
+for the first input of a new run, so it misses the follow-ups placed with it, steers placed mid-run and notes. A typed input and a review commit
 right after Pi admits them, which has no hook for queued inputs; answers commit with their reply. Something the user must see
 exactly once and that feeds the result the owner reports, like the lander waking a landed branch's starter, stays a
 call, idempotent by request id; when it calls up the layering, it goes through an
 [extension point](contracts.md#services-in-apits).
 `onCommit(host.harness(), …)` (`lib/commits.ts`, over Pi Durable's `Session.observeCommits`) remains for watching Pi's
-own records (entries, tasks, submissions, conversation records, usage and live documents), which are no domain events;
-each such watcher says so in a comment above it. Do not invent an event only to replace one.
+own records (entries, tasks, submissions, conversation records, usage and live documents), which are no domain events.
+Do not invent an event only to replace one.
 
 ## Browser events
 
@@ -105,3 +120,8 @@ facet is still loading; they need not wait for ready.
 A reload of a rendered page (a core restart, a switch to a new web bundle, F5) paints the previous page's view from
 `sessionStorage` before any module loads and fades it out once the app has rendered and settled
 (`web/src/sdk/resume.ts`); `covered()` from `@/sdk/solid` is true while that picture still covers the page, so a loading overlay can stay away.
+Before it fades, the page gets back the transcript's reading position, the text of named fields, the focused field
+with its caret and the keys typed while the picture showed (`web/src/sdk/resume-place.ts`). A text field opts in with
+`data-resume="<key>"` (every `PromptBox` is named by its draft); a field the new page already filled keeps its text,
+and typed keys are dropped when the focused field did not come back unchanged. The transcript comes back at its top
+row when that row is among the entries the new page loads first; otherwise it follows the end.

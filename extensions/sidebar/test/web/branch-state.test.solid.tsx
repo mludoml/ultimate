@@ -5,7 +5,7 @@ import { flush } from 'solid-js'
 import { expect, it, vi } from 'vitest'
 import { ROOT } from '@/sdk/solid'
 import { provide } from '@/sdk/types.ts'
-import { parseConversationId, parseEntryId } from '../../../../lib/ids.ts'
+import { parseConversationId, parseEntryId } from '../../../../lib/ids.shared.ts'
 import { SOURCE_HEADER } from '../../../../shared/protocol.ts'
 import type { ExtensionActionRequest, UiUpdateRequest } from '../../../../shared/protocol.ts'
 import { expectDistinctAgentNames } from '../../../../test/web/agent-names.ts'
@@ -17,7 +17,6 @@ import { ConversationPhase } from '../../../conversations/ui.solid.tsx'
 import { RootsDoc } from '../../../lineage/refs.ts'
 import { MessagesDoc } from '../../../messages/refs.ts'
 import { RunsDoc, StandingDoc } from '../../../subagents/refs.ts'
-import { PreviewUp } from '../../points.ts'
 import { Conversations } from '../../sidebar.solid.tsx'
 
 const harness = vi.hoisted(() => ({
@@ -223,39 +222,6 @@ it("shows the coordinator's own turns and calls, the tree's cost, its workers an
   harness.activity = {}
 })
 
-it('uses the running preview for user waits and idle branches', async ({ onTestFinished }) => {
-  await registry.setLoaders({})
-  const { container, root } = await mount(onTestFinished)
-  const row = container.querySelector(`[data-in-flight="${branch}"]`)!
-  expect(row.querySelector('[title="idle"]')).not.toBeNull()
-  await registry.setLoaders({
-    'extensions/sample/web.solid.tsx': async () => ({
-      default: { provides: [provide(PreviewUp, (id) => () => id() === branch)] },
-    }),
-  })
-  await settle()
-  flush()
-  expect(row.querySelector('[title="preview up"]')).not.toBeNull()
-  expect(row.querySelector('[data-status="awaiting"]')?.className).not.toContain(
-    'animate-pulse-dot',
-  )
-  root().send('doc', {
-    kind: MessagesDoc.kind,
-    value: {
-      messages: [
-        { id: 1, from: branch, to: 'user', text: 'Ready?', at: 1, reply: true, state: 'delivered' },
-      ],
-      next: 2,
-    },
-  })
-  flush()
-  expect(row.querySelector('[title="preview awaits you"]')).not.toBeNull()
-  await registry.setLoaders({})
-  await settle()
-  flush()
-  expect(row.querySelector('[title="waits on you"]')).not.toBeNull()
-})
-
 it('lets an agent switch, rename, and persist a folded section', async ({ onTestFinished }) => {
   await registry.setLoaders({})
   const { container } = await mount(onTestFinished)
@@ -266,7 +232,7 @@ it('lets an agent switch, rename, and persist a folded section', async ({ onTest
     expect(result).toMatchObject({ ok: true })
     flush()
   }
-  await act('Earlier', 'setOpen', [true])
+  await act('Earlier conversations', 'setOpen', [true])
   await expectDistinctAgentNames(agent)
   await act('A branch · #12', 'press')
   await uiState.flush()

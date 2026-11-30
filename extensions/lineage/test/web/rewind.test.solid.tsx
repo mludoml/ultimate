@@ -4,7 +4,7 @@ import { createAgent } from '@ui-sdk/solid/agent'
 import { flush } from 'solid-js'
 import { expect, it, vi } from 'vitest'
 import { ConversationScope, ROOT } from '@/sdk/solid'
-import { parseConversationId, parseEntryId } from '../../../../lib/ids.ts'
+import { parseConversationId, parseEntryId } from '../../../../lib/ids.shared.ts'
 import { SOURCE_HEADER } from '../../../../shared/protocol.ts'
 import { expectDistinctAgentNames } from '../../../../test/web/agent-names.ts'
 import { FakeSource, fakeSubscriptions } from '../../../../test/web/fake-source.ts'
@@ -91,6 +91,10 @@ it('lets an agent preview and go back to a message only in the shown non-root co
   expect(buttons()).toEqual([])
   await settle()
   server.of(ROOT)!.send('doc', { kind: RootsDoc.kind, value: { roots: [ROOT] } })
+  sources[0].send('conversations', [
+    { id: ROOT, busy: false },
+    { id: conversation, busy: false },
+  ])
   flush()
   expect(buttons().map((button) => button.getAttribute('data-lineage-go-back'))).toEqual([
     '11',
@@ -116,4 +120,8 @@ it('lets an agent preview and go back to a message only in the shown non-root co
   await press('Confirm go back')
   expect(rewind).toHaveBeenCalledExactlyOnceWith({ conversation, at, summarize: false }, 'agent')
   expect(dialog()).toBeNull()
+
+  sources[0].send('conversations', [{ id: conversation, busy: false, external: 'antigravity' }])
+  flush()
+  expect(buttons()).toEqual([])
 })

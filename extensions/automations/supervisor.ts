@@ -8,13 +8,13 @@ import type {
 import { constants } from 'node:fs'
 import type { Dirent } from 'node:fs'
 import { access, appendFile, mkdir, readFile, readdir, rm, writeFile } from 'node:fs/promises'
-import { basename, join } from 'node:path'
+import { join } from 'node:path'
 import { BACKGROUND_CONTEXT } from '@earendil-works/chord/context'
 import { defineTask, InboxDoc, ROOT_CONVERSATION_ID } from '@earendil-works/pi-durable'
 import type { ExtensionHost } from '../../server/extensions.ts'
-import { discoverAgents } from '../../lib/agents.ts'
-import { FIRST_CHAPTER } from '../../lib/chapters.ts'
-import { isMissing, settled } from '../../lib/errors.ts'
+import { agentDefinitions } from '../../lib/agents.ts'
+import { chapterScriptsRoot } from '../../lib/chapters.ts'
+import { isMissing, settled } from '../../lib/errors.shared.ts'
 import type { AgentDefinition } from '../../lib/agents.ts'
 import {
   closeOutput,
@@ -29,6 +29,7 @@ import { Standing, SubagentsApi } from '../subagents/api.ts'
 import { MessagesApi } from '../messages/api.ts'
 import { WorkspacesApi } from '../workspaces/api.ts'
 import { Done, Escalated, Exited, Started } from './refs.ts'
+import { describeSchedule } from './schedule.ts'
 import type { Automations as Ledger } from './server.ts'
 import {
   doneText,
@@ -39,8 +40,14 @@ import {
   STANDING,
   trimLog,
   WatcherLabel,
-} from './types.ts'
-import type { Manifest, Automation, AutomationListItem, Effect, Subscriber } from './types.ts'
+} from './types.shared.ts'
+import type {
+  Manifest,
+  Automation,
+  AutomationListItem,
+  Effect,
+  Subscriber,
+} from './types.shared.ts'
 
 const owner = {
   ownership: { kind: 'conversation' as const },
@@ -143,13 +150,7 @@ export function supervisor(
   }))
   const { runs, launches, effects } = reloadStableProcessState
   const chapterIsolatedRuntimeRoot = () =>
-    join(
-      host.userHome,
-      '.ultimate/automations',
-      host.chapter.name === FIRST_CHAPTER
-        ? basename(host.home)
-        : `${basename(host.home)}@${host.chapter.name}`,
-    )
+    chapterScriptsRoot(host.userHome, host.home, host.chapter.name)
   const folder = (id: string) => join(chapterIsolatedRuntimeRoot(), id)
   const projectDir = (id: string) => join(host.projectRoot, '.ultimate/automations', id)
   const runPath = (sub: Pick<Automation, 'id' | 'scope'>) =>
@@ -284,9 +285,7 @@ export function supervisor(
     return child.id
   }
   async function agentFor(caller?: ConversationId): Promise<Prepared> {
-    const profile = (
-      await discoverAgents(host.ultimateRoot, host.projectRoot, host.userHome, host.modelRuntime)
-    ).definitions.find((d) => d.name === 'watcher')
+    const profile = (await agentDefinitions(host)).definitions.find((d) => d.name === 'watcher')
     if (!profile) throw new Error('Missing watcher agent definition')
     const parentId =
       caller ?? (await host.need(SubagentsApi).standing('ultimate', BACKGROUND_CONTEXT))
@@ -355,7 +354,13 @@ export function supervisor(
             ? `${brief(sub)}\nWrite and briefly test run, then use automation resume {id:"${sub.id}"}. Ending your turn before resume or escalate escalates it.`
             : kind === 'failed'
               ? `Automation ${sub.id} "${sub.name}" failed (${sub.script!.failures ?? 1} of ${FAILURE_LIMIT} in a row; the ${FAILURE_LIMIT}rd escalates by itself): ${text}\nInvestigate, fix run, and use automation resume, or automation escalate with a clear reason when it cannot work. Ending your turn without resuming escalates it.\n${sub.scope === 'project' ? `${brief(sub)}\n` : ''}Last 50 log lines:\n${await tail(sub.id)}`
-              : `Automation ${sub.id} "${sub.name}" ${kind}: ${text}`
+              : `Automation ${sub.id} "${sub.name}" ${kind}${
+                  text.trim()
+                    ? `: ${text}`
+                    : kind === 'fired' && sub.schedule
+                      ? ` (${describeSchedule(sub.schedule)})`
+                      : ''
+                }`
         const alreadyMessagedUltimate =
           kind === 'escalated'
             ? (await runtime.snapshot(Standing, ROOT_CONVERSATION_ID, ctx))?.ultimate
@@ -630,30 +635,42 @@ export function supervisor(
           host.notice(`Automation ${id} recovery could not be recorded: ${String(error)}`)
         })
     }
-    async function line(text: string, stdout: boolean) {
+    const pendingLines: { text: string; stdout: boolean }[] = []
+    function line(text: string, stdout: boolean) {
+      pendingLines.push({ text, stdout })
+      if (pendingLines.length === 1) enqueue(lines)
+    }
+    async function lines() {
+      const batch = pendingLines.splice(0)
       if (!run.active) return
       const path = join(dir, 'output.log')
-      await appendFile(path, `${text}\n`)
+      await appendFile(path, batch.map(({ text }) => `${text}\n`).join(''))
       const output = await readFile(path, 'utf8')
       const trimmed = trimLog(output)
       if (trimmed !== output) await writeFile(path, trimmed)
-      const fire = fireText(text, stdout)
-      const done = doneText(text, stdout)
-      if (done !== undefined) run.done = done
+      const fires: string[] = []
+      for (const { text, stdout } of batch) {
+        const fire = fireText(text, stdout)
+        if (fire !== undefined) fires.push(fire)
+        const done = doneText(text, stdout)
+        if (done !== undefined) run.done = done
+      }
       await host.harness().commit(async (tx) => {
         const saved = (await tx.doc(Automations)).automations[id]
         if (!saved || saved.script!.pid !== child.pid || saved.script!.state !== 'running') return
         saved.script!.lastOutputAt = saved.updatedAt = Date.now()
-        if (fire === undefined || run.afterFire) return
-        resetFailuresOnSuccessfulFire(saved)
-        await fireAutomation(tx, saved, Date.now(), fire)
-        if (!saved.enabled) {
-          run.stopped = 'pause'
-          run.afterFire = true
-        } else if (saved.script!.once) {
-          saved.script!.state = 'done'
-          saved.enabled = false
-          run.afterFire = true
+        for (const fire of fires) {
+          if (run.afterFire) return
+          resetFailuresOnSuccessfulFire(saved)
+          await fireAutomation(tx, saved, Date.now(), fire)
+          if (!saved.enabled) {
+            run.stopped = 'pause'
+            run.afterFire = true
+          } else if (saved.script!.once) {
+            saved.script!.state = 'done'
+            saved.enabled = false
+            run.afterFire = true
+          }
         }
       }, BACKGROUND_CONTEXT)
       if (run.afterFire && child.pid) {
@@ -673,16 +690,15 @@ export function supervisor(
         while ((index = pending.indexOf('\n')) !== -1) {
           const text = pending.slice(0, index).replace(/\r$/, '')
           pending = pending.slice(index + 1)
-          enqueue(() => line(text, stdout))
+          line(text, stdout)
         }
         if (Buffer.byteLength(pending) > MAX_UNTERMINATED_OUTPUT_BYTES) {
-          const incompleteNonProtocolLine = pending
+          line(pending, false)
           pending = ''
-          enqueue(() => line(incompleteNonProtocolLine, false))
         }
       })
       stream.on('end', () => {
-        if (pending) enqueue(() => line(pending, stdout))
+        if (pending) line(pending, stdout)
       })
     }
     await run.queue

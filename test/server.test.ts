@@ -26,6 +26,35 @@ import { writeSecret } from '../extensions/secrets/store.ts'
 import { UserInputEvent } from '../shared/events.ts'
 
 describe('server', () => {
+  it('tells each page whose view it shows, and tells open pages again when the extension naming viewers goes', async () => {
+    const { server } = await fixture(false, {
+      viewers: `import { defineExtension } from '@earendil-works/pi-durable'
+
+let remove
+export default host => {
+  remove = host.viewers.identify((device) => device.device.replace(' ', '-'))
+  return defineExtension({ name: 'viewers' })
+}
+export const actions = { stop: async () => { remove(); return true } }`,
+    })
+    const stream = await attach(server, { view: false })
+    try {
+      const viewers = () =>
+        stream.events.filter((event) => event.name === 'viewer').map((event) => event.data)
+      await until(() => viewers().length === 1)
+      expect(stream.events.map((event) => event.name).slice(0, 3)).toEqual([
+        'stream',
+        'viewer',
+        'system',
+      ])
+      expect(viewers()).toEqual([{ viewer: 'desktop-other' }])
+      await post(server, '/api/extensions/viewers/actions/stop', { args: null })
+      await until(() => viewers().length === 2)
+      expect(viewers()[1]).toEqual({})
+    } finally {
+      await stream.close()
+    }
+  })
   it('admits registered identities for API, SSE, actions and assets, then revokes on disposal and unload', async () => {
     const origin = 'https://rog.example.ts.net:5799'
     const { server, options } = await fixture(false, {
@@ -521,6 +550,98 @@ export default host => { host.resource('cleanup.process',()=>{
     expect(JSON.stringify(events)).not.toContain('secret')
     await server.root.abort(context)
   })
+  it('places each typed input with the login of the person who typed it, queued or not', async () => {
+    const origin = 'https://rog.example.ts.net:5799'
+    const { server } = await fixture(false, {
+      access: `import { defineExtension } from '@earendil-works/pi-durable'
+export default host => {
+  host.access.allow({ origin: '${origin}', verify: async ({ headers }) => ({ login: headers['tailscale-user-login'] }) })
+  return defineExtension({ name: 'access' })
+}`,
+    })
+    server.host.faux!.setResponses([held, fauxAssistantMessage('Answered')])
+    const submit = (text: string, login?: string, whenBusy?: string, source?: string) =>
+      new Promise<number>((resolve, reject) => {
+        const req = request(
+          server.url + '/api/conversations/1/submit',
+          {
+            method: 'POST',
+            headers: {
+              'content-type': 'application/json',
+              ...(login
+                ? {
+                    host: new URL(origin).host,
+                    origin,
+                    'x-forwarded-for': '100.64.0.2',
+                    'tailscale-user-login': login,
+                  }
+                : { origin: server.url }),
+              ...(source ? { 'x-ultimate-source': source } : {}),
+            },
+          },
+          (response) => {
+            resolve(response.statusCode!)
+            response.resume()
+          },
+        )
+        req.on('error', reject)
+        req.end(JSON.stringify({ text, whenBusy }))
+      })
+    expect(await submit('from alice', 'alice@example.com')).toBe(202)
+    expect(await submit('steer from bob', 'bob@example.com', 'steer')).toBe(202)
+    expect(await submit('follow-up from loopback', undefined, 'followUp')).toBe(202)
+    expect(await submit('follow-up from alice', 'alice@example.com', 'followUp')).toBe(202)
+    // A page's agent bridge typing in Alice's browser is not Alice.
+    expect(await submit('follow-up by an agent', 'alice@example.com', 'followUp', 'agent')).toBe(
+      202,
+    )
+    expect((await post(server, '/api/conversations/1/abort')).status).toBe(200)
+    expect(await submit('next')).toBe(202)
+    await until(
+      async () =>
+        (await server.harness.snapshot(LiveDoc, server.root.id, context))?.run === undefined,
+    )
+    // The page learns its own login from the stream's handshake, so it recalls only that writer's queued input.
+    const handshake = await new Promise<string>((resolve, reject) => {
+      const req = request(
+        server.url + '/api/events',
+        {
+          headers: {
+            host: new URL(origin).host,
+            origin,
+            'x-forwarded-for': '100.64.0.2',
+            'tailscale-user-login': 'alice@example.com',
+          },
+        },
+        (response) => {
+          response.setEncoding('utf8')
+          let received = ''
+          response.on('data', (chunk: string) => {
+            received += chunk
+            if (!/event: stream\ndata: .*\n/.test(received)) return
+            resolve(received)
+            response.destroy()
+          })
+        },
+      )
+      req.on('error', reject)
+      req.end()
+    })
+    expect(handshake).toContain('"login":"alice@example.com"')
+    const inputs = (await server.root.context(context)).entries.flatMap((entry) =>
+      entry.kind === 'pi.user' && entry.model?.[0]?.role === 'user'
+        ? [[entry.model[0].content, entry.data]]
+        : [],
+    )
+    expect(inputs).toEqual([
+      ['from alice', { login: 'alice@example.com' }],
+      ['steer from bob', { login: 'bob@example.com' }],
+      ['follow-up from loopback', undefined],
+      ['follow-up from alice', { login: 'alice@example.com' }],
+      ['follow-up by an agent', undefined],
+      ['next', undefined],
+    ])
+  })
   it('orders live-added sections and tools deterministically across reopen', async () => {
     const { server, options } = await fixture(false, {
       a: orderedSource('a'),
@@ -597,10 +718,7 @@ export default host => { host.resource('cleanup.process',()=>{
     )
     await post(server, '/api/ui', { ops: [{ key: 'shell.panel', value: 'settings' }] })
     const fork = await server.root.fork(entry.id, { ownership: { kind: 'ownerless' } }, context)
-    expect(await server.harness.snapshot(UiState, fork.id, context)).toEqual({
-      'shell.panel': 'tasks',
-      'ui.rev': 2,
-    })
+    expect(await server.harness.snapshot(UiState, fork.id, context)).toBeUndefined()
     expect(await server.host.uiState(context)).toEqual({ 'shell.panel': 'settings', 'ui.rev': 3 })
     await post(server, '/api/ui', { ops: [{ key: 'shell.panel', value: 'tasks' }] })
     await first.close()
@@ -652,8 +770,9 @@ export default host => { host.resource('cleanup.process',()=>{
   it('streams a SQLite tool turn as ops that exactly replicate the committed view', async () => {
     const { server } = await fixture()
     const stream = await attach(server)
-    expect(stream.events.slice(0, 6).map((event) => event.name)).toEqual([
+    expect(stream.events.slice(0, 7).map((event) => event.name)).toEqual([
       'stream',
+      'viewer',
       'system',
       'conversations',
       'ui',
@@ -1070,7 +1189,11 @@ export const actions = {
       { error: 'probe failed', status: 500, rev: expect.any(Number) },
     ])
     expect(answers(first, 3)).toEqual([
-      { error: 'Unknown extension action', status: 404, rev: expect.any(Number) },
+      {
+        error: 'Unknown action probe/missing (available: runs, set, tick, value)',
+        status: 404,
+        rev: expect.any(Number),
+      },
     ])
     const failed = await post(server, '/api/extensions/probe/actions/value', {
       args: { fail: true },
@@ -1156,8 +1279,9 @@ export const actions = { list: async (_args, ctx) => ctx.host.conversations() }`
     expect(summary()).toMatchObject({ title: 'Explicit title', inputAt: 1000, answerAt: 2000 })
     await stream.close()
   })
-  it('streams extension document snapshots and deltas, with a notice for unknown kinds', async () => {
+  it('streams an absent document as its initial value without creating it, then its creation and deltas', async () => {
     const { server } = await fixture(true)
+    const counter = server.extensions.doc('test.counter')!
     const stream = await attach(server, { docs: ['test.counter', 'missing'] })
     await until(() => stream.events.some((event) => event.name === 'doc'))
     expect(stream.events.find((event) => event.name === 'doc')!.data).toEqual({
@@ -1167,17 +1291,28 @@ export const actions = { list: async (_args, ctx) => ctx.host.conversations() }`
     expect(stream.events.find((event) => event.name === 'notice')!.data).toEqual(
       expect.objectContaining({ message: 'Unknown extension document: missing' }),
     )
-    server.host.faux!.setResponses([
-      fauxAssistantMessage([fauxToolCall('increment', {})], { stopReason: 'toolUse' }),
-      fauxAssistantMessage('Incremented'),
-    ])
-    await post(server, '/api/conversations/1/submit', { text: 'increment' })
-    await server.harness.waitForIdle(context)
-    await until(() => stream.events.some((event) => event.name === 'docOps'))
-    let value = { count: 0 }
-    for (const event of stream.events)
-      if (event.name === 'docOps') value = applyImmutable(value, (event.data as { ops: Op[] }).ops)
-    expect(value).toEqual({ count: 1 })
+    expect(await server.harness.snapshot(counter, server.root.id, context)).toBeUndefined()
+    const streamed = () => {
+      let value: unknown
+      for (const event of stream.events) {
+        const data = event.data as { kind: string; value?: unknown; ops?: Op[] }
+        if (event.name === 'doc') value = data.value
+        if (event.name === 'docOps') value = applyImmutable(value as object, data.ops!)
+      }
+      return value
+    }
+    const increment = async () => {
+      server.host.faux!.setResponses([
+        fauxAssistantMessage([fauxToolCall('increment', {})], { stopReason: 'toolUse' }),
+        fauxAssistantMessage('Incremented'),
+      ])
+      await post(server, '/api/conversations/1/submit', { text: 'increment' })
+      await server.harness.waitForIdle(context)
+    }
+    await increment()
+    await until(() => (streamed() as { count: number }).count === 1)
+    await increment()
+    await until(() => (streamed() as { count: number }).count === 2)
     await stream.close()
   })
   it('watches an existing document without committing to its conversation again', async () => {
@@ -1216,6 +1351,9 @@ export const actions = { list: async (_args, ctx) => ctx.host.conversations() }`
   })
   it('carries subscriptions opened and closed on one stream in batches, each event tagged with its id', async () => {
     const { server } = await fixture(true)
+    await server.root.commit(async (tx) => {
+      await tx.doc(server.extensions.doc('test.counter')!, server.root.id)
+    }, context)
     const stream = await attach(server, { docs: ['test.counter'] })
     const { id } = stream.events.find((event) => event.name === 'stream')!.data as { id: string }
     const batch = (
@@ -1505,11 +1643,14 @@ export const actions = {
     const missing = await post(server, '/api/extensions/race/actions/value', { args: null })
     expect(missing).toEqual({
       status: 404,
-      data: { error: 'Unknown extension action', rev: expect.any(Number) },
+      data: {
+        error: 'Unknown action race/value (available: abortError, mode, release, status, value)',
+        rev: expect.any(Number),
+      },
     })
     await until(() => answers().length === 2)
     expect(answers()[1]).toEqual({
-      error: 'Unknown extension action',
+      error: 'Unknown action race/value (available: abortError, mode, release, status, value)',
       status: 404,
       rev: missing.data.rev,
     })
@@ -1566,7 +1707,7 @@ export const actions = { value: async () => 'ok' }`,
   })
   it('runs logins in the models extension: prompt, answer, cancel, no credential leak, dead flows cancelled', async () => {
     const { server, options } = await fixture(false, {
-      models: `export { default, actions, docs, userActions } from ${JSON.stringify(resolvePath('extensions/models/server.ts'))}`,
+      models: `export { default, actions, docs, userActions, traceSealed } from ${JSON.stringify(resolvePath('extensions/models/server.ts'))}`,
     })
     vi.spyOn(server.host.modelRuntime, 'getProvider').mockReturnValue({
       id: 'stub',
@@ -1659,5 +1800,56 @@ export const actions = { value: async () => 'ok' }`,
     expect(
       (await reopened.harness.snapshot(Logins, 1 as ConversationId, context))?.flows.dead,
     ).toEqual({ provider: 'stub', type: 'api_key', status: 'cancel', events: [] })
+  })
+
+  it('returns distinct actionable errors for unknown, disabled, failed, web-only and misspelled extension actions', async () => {
+    const { server, options } = await fixture(true, {
+      good: `import { defineExtension } from '@earendil-works/pi-durable'
+export default defineExtension({ name: 'good' })
+export const actions = { status: () => 'ok', ping: () => 'pong' }`,
+      empty: `import { defineExtension } from '@earendil-works/pi-durable'
+export default defineExtension({ name: 'empty' })`,
+      broken: `throw new Error('boom during load')`,
+      off: `import { defineExtension } from '@earendil-works/pi-durable'
+export default defineExtension({ name: 'off' })
+export const actions = { run: () => 'ok' }`,
+      waiting: `import { defineExtension } from '@earendil-works/pi-durable'
+export default defineExtension({ name: 'waiting' })
+export const actions = { run: () => 'ok' }`,
+    })
+    const waitingApi = join(options.projectRoot, 'extensions/waiting/api.ts')
+    await writeFile(waitingApi, "export const requires = ['off']\n")
+    server.vite.watcher.emit('add', waitingApi)
+    const settings = join(options.projectRoot, '.ultimate/settings.json')
+    await writeFile(
+      settings,
+      JSON.stringify({
+        extensions: { enable: ['good', 'empty', 'broken', 'waiting'], disable: ['off'] },
+      }),
+    )
+    server.vite.watcher.emit('change', settings)
+    await until(() => {
+      const info = (name: string) => server.extensions.info().find((entry) => entry.name === name)
+      return !server.extensions.action('off', 'run') && Boolean(info('waiting')?.offForMissing)
+    })
+
+    const cases: [string, string, string][] = [
+      ['ghost', 'run', 'Unknown extension: ghost (cannot call ghost/run)'],
+      ['off', 'run', 'Extension off is disabled: cannot call off/run'],
+      ['waiting', 'run', 'Extension waiting is disabled (requires off): cannot call waiting/run'],
+      ['broken', 'run', 'Extension broken failed to load: Error: boom during load'],
+      ['web-only', 'run', 'Extension web-only has no server facet (cannot call web-only/run)'],
+      ['good', 'typo', 'Unknown action good/typo (available: ping, status)'],
+      ['empty', 'run', 'Unknown action empty/run (extension defines no actions)'],
+    ]
+    const signal = new AbortController().signal
+    for (const [ext, action, expected] of cases) {
+      const response = await post(server, `/api/extensions/${ext}/actions/${action}`, {
+        args: null,
+      })
+      expect(response.status).toBe(404)
+      expect(response.data.error).toContain(expected)
+      await expect(server.extensions.invoke(ext, action, null, signal)).rejects.toThrow(expected)
+    }
   })
 })

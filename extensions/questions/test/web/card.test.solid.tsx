@@ -4,8 +4,8 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { expectDistinctAgentNames } from '../../../../test/web/agent-names.ts'
 import { FakeSource, fakeSubscriptions } from '../../../../test/web/fake-source.ts'
 import { renderSolid } from '../../../../test/web/solid-dom-setup.ts'
-import type { Message } from '../../open.ts'
-import { CARDS_KEY } from '../../state.ts'
+import type { Message } from '../../open.web.ts'
+import { CARDS_KEY } from '../../state.web.ts'
 
 const harness = vi.hoisted(() => ({
   sources: [] as FakeSource[],
@@ -56,7 +56,9 @@ vi.mock('../../../../web/src/sdk/client.ts', async () => {
   }
 })
 
-import { store, uiState } from '../../../../web/src/sdk/client.ts'
+import { registry, store, uiState } from '../../../../web/src/sdk/client.ts'
+import { FileUpload, provide } from '../../../../web/src/sdk/solid.ts'
+import { installShortcuts } from '../../../../web/src/app/keyboard.ts'
 import { MessageQuestions } from '../../card.solid.tsx'
 
 const agent = createAgent()
@@ -124,7 +126,7 @@ it('shows the saved picks, note and open question on a fresh mount', () => {
     <MessageQuestions message={message} keys={false} withActions={false} />
   ))
   expect(card.textContent).toContain('2/2')
-  expect(card.querySelector<HTMLTextAreaElement>('textarea[data-note]')?.value).toBe(
+  expect(card.querySelector<HTMLTextAreaElement>('[data-note-box] textarea')?.value).toBe(
     'Peak colour on the phone too',
   )
   expect(card.querySelector('fieldset[data-current] button[data-selected]')?.textContent).toContain(
@@ -148,7 +150,10 @@ it('announces the current choice and rating, and clears picks without advancing'
   await press(sidebar)
   expect(choice(sidebar)?.getAttribute('aria-current')).toBe('true')
   expect(choice(status)?.getAttribute('aria-current')).toBeNull()
-  const key = (value: string) => window.dispatchEvent(new KeyboardEvent('keydown', { key: value }))
+  const key = (value: string) =>
+    document.body.dispatchEvent(
+      new KeyboardEvent('keydown', { key: value, bubbles: true, cancelable: true }),
+    )
   key('Escape')
   await vi.advanceTimersByTimeAsync(350)
   flush()
@@ -170,6 +175,84 @@ it('announces the current choice and rating, and clears picks without advancing'
   expect(choice(rating)?.getAttribute('aria-current')).toBe('true')
   expect(choice('Rating 2 · question 3 · message 7')?.getAttribute('aria-current')).toBeNull()
   await uiState.flush()
+})
+
+it('Escape undoes the answer, then clears the pick, and only then stops a busy run', async ({
+  onTestFinished,
+}) => {
+  const stopRun = vi.fn<() => void>()
+  await registry.setLoaders({
+    '/extensions/agent/web.solid.tsx': async () => ({
+      default: {
+        commands: [
+          {
+            id: 'agent.stop',
+            title: 'Stop the run',
+            keys: 'escape',
+            whileTyping: true,
+            run: stopRun,
+          },
+        ],
+      },
+    }),
+  })
+  const uninstall = installShortcuts()
+  onTestFinished(async () => {
+    uninstall()
+    await registry.setLoaders({})
+  })
+  const page = renderSolid(() => (
+    <>
+      <MessageQuestions message={message} keys={true} withActions={false} />
+      <div data-composer-target="conversation">
+        <textarea aria-label="Composer" />
+      </div>
+    </>
+  ))
+  await press('Option 2 · Status line · question 1 · message 5')
+  await press('Send 1 of 2: answer to message 5')
+  const composer = page.querySelector<HTMLTextAreaElement>('[aria-label="Composer"]')!
+  composer.focus()
+  const escape = () =>
+    (document.activeElement ?? document.body).dispatchEvent(
+      new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }),
+    )
+  escape()
+  composer.blur()
+  flush()
+  await vi.advanceTimersByTimeAsync(3000)
+  expect(stopRun).not.toHaveBeenCalled()
+  expect(harness.actions).toEqual([])
+  const option = '[aria-label="Option 2 · Status line · question 1 · message 5"]'
+  expect(document.querySelector(option)?.hasAttribute('data-selected')).toBe(true)
+  escape()
+  flush()
+  expect(document.querySelector(option)?.hasAttribute('data-selected')).toBe(false)
+  expect(stopRun).not.toHaveBeenCalled()
+  escape()
+  await vi.advanceTimersByTimeAsync(0)
+  expect(stopRun).toHaveBeenCalledOnce()
+})
+
+it('in the undo window, Enter and Escape on another control are that control’s, not the card’s', async () => {
+  const page = renderSolid(() => (
+    <>
+      <MessageQuestions message={{ ...message, id: 12 }} keys={true} withActions={false} />
+      <button type="button">Elsewhere</button>
+    </>
+  ))
+  await press('Option 2 · Status line · question 1 · message 12')
+  await press('Send 1 of 2: answer to message 12')
+  const elsewhere = page.querySelector<HTMLButtonElement>('button:not([aria-label])')!
+  elsewhere.focus()
+  for (const key of ['Enter', 'Escape']) {
+    const event = new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true })
+    elsewhere.dispatchEvent(event)
+    expect(event.defaultPrevented).toBe(false)
+  }
+  await vi.advanceTimersByTimeAsync(0)
+  expect(harness.actions).toEqual([])
+  expect(page.querySelector('[aria-label="Undo: answer to message 12"]')).not.toBeNull()
 })
 
 it('opens the next question on Enter when recommended picks answer every question', async () => {
@@ -194,11 +277,15 @@ it('opens the next question on Enter when recommended picks answer every questio
   ))
   const current = () => card.querySelector('[data-question] fieldset[data-current]')
   expect(current()?.closest('[data-question]')?.getAttribute('data-question')).toBe('0')
-  window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter' }))
+  document.body.dispatchEvent(
+    new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }),
+  )
   flush()
   expect(current()?.closest('[data-question]')?.getAttribute('data-question')).toBe('1')
   expect(card.querySelector('[aria-label="Undo: answer to message 9"]')).toBeNull()
-  window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter' }))
+  document.body.dispatchEvent(
+    new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }),
+  )
   await vi.advanceTimersByTimeAsync(3000)
   expect(harness.actions).toEqual([
     {
@@ -220,7 +307,7 @@ it('keeps typed drafts without recording them, and records a person picking and 
   const card = renderSolid(() => (
     <MessageQuestions message={typed} keys={false} withActions={false} />
   ))
-  const note = card.querySelector<HTMLTextAreaElement>('textarea[data-note]')!
+  const note = card.querySelector<HTMLTextAreaElement>('[data-note-box] textarea')!
   for (const text of ['O', 'Ok', 'Ok!']) {
     note.value = text
     note.dispatchEvent(new InputEvent('input', { bubbles: true }))
@@ -312,4 +399,70 @@ it('lets an agent choose, undo a send, send again, and dismiss another card', as
     },
     { name: 'dismiss', args: { messageId: 6 }, source: 'agent' },
   ])
+})
+
+it('holds Send while a note’s file uploads, then sends it to the asker as an attachment line', async () => {
+  let finish!: () => void
+  const uploaded = new Promise<void>((resolve) => {
+    finish = resolve
+  })
+  await registry.setLoaders({
+    '/extensions/uploads/web.solid.tsx': async () => ({
+      default: {
+        provides: [
+          provide(FileUpload, () => () => ({
+            upload: async (file: File) => {
+              await uploaded
+              return { path: `/tmp/attachments/${file.name}` }
+            },
+            maxBytes: 1024,
+            keptMs: 1000,
+          })),
+        ],
+      },
+    }),
+  })
+  const card = renderSolid(() => (
+    <MessageQuestions message={{ ...message, id: 11 }} keys={false} withActions={false} />
+  ))
+  await vi.advanceTimersByTimeAsync(10)
+  flush()
+  const note = card.querySelector<HTMLTextAreaElement>('[data-note-box] textarea')!
+  note.value = 'See the log'
+  note.dispatchEvent(new InputEvent('input', { bubbles: true }))
+  const picker = card.querySelector<HTMLInputElement>(
+    '[aria-label="Attach files to the note to message 11"] input',
+  )!
+  Object.defineProperty(picker, 'files', {
+    value: [new File(['boom'], 'build.log', { type: 'text/plain' })],
+  })
+  picker.dispatchEvent(new Event('change', { bubbles: true }))
+  await vi.advanceTimersByTimeAsync(10)
+  flush()
+  expect(card.textContent).toContain('build.log')
+  const send = () =>
+    card.querySelector<HTMLButtonElement>('[aria-label="Send note: answer to message 11"]')!
+  expect(send().disabled).toBe(true)
+  note.dispatchEvent(
+    new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }),
+  )
+  await vi.advanceTimersByTimeAsync(3000)
+  expect(harness.actions).toEqual([])
+  finish()
+  await vi.advanceTimersByTimeAsync(10)
+  flush()
+  await press('Send note: answer to message 11')
+  await vi.advanceTimersByTimeAsync(3000)
+  expect(harness.actions).toEqual([
+    {
+      name: 'answer',
+      args: {
+        messageId: 11,
+        answers: [],
+        note: 'See the log\n\nAttached file: `build.log` (4 B, text/plain) at `/tmp/attachments/build.log`',
+      },
+      source: 'agent',
+    },
+  ])
+  await registry.setLoaders({})
 })

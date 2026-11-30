@@ -5,7 +5,7 @@ import type {
   Task,
   ToolExecutionApi,
 } from '@earendil-works/pi-durable'
-import { apis, openers, until } from '../../../test/helpers.ts'
+import { apis, openers, until, createTestExtensionHost } from '../../../test/helpers.ts'
 import { BACKGROUND_CONTEXT as context, awaitWithContext } from '@earendil-works/chord/context'
 import { createModels } from '@earendil-works/pi-ai/models'
 import { obj } from '@earendil-works/pi-schema'
@@ -18,6 +18,7 @@ import type { FauxResponseFactory } from '@earendil-works/pi-ai/providers/faux'
 import {
   configure,
   createRegistry,
+  defineDoc,
   defineExtension,
   defineTask,
   defineTool,
@@ -36,7 +37,6 @@ import subagents from '../../subagents/server.ts'
 import { Workspaces } from '../../workspaces/workspaces.ts'
 import { concludedIn } from '../../conversations/projection.ts'
 import { Metadata } from '../../../server/metadata.ts'
-import type { ExtensionHost } from '../../../server/extensions.ts'
 
 const cleanups: (() => Promise<void>)[] = []
 afterEach(async () => {
@@ -92,7 +92,7 @@ async function fixture(
   const services = apis()
   services.provided.set('conversations', { concludedIn })
   services.provided.set('workspaces', { doc: Workspaces, get: async () => undefined })
-  const host = {
+  const host = createTestExtensionHost({
     ...services,
     harness: () => harness,
     metadata: Metadata,
@@ -100,7 +100,7 @@ async function fixture(
     onOpen: lifecycle.onOpen,
     scanSubmissions: (...args: Parameters<MemoryStorage['scanSubmissions']>) =>
       storage.scanSubmissions(...args),
-  } as unknown as ExtensionHost
+  })
   const subagentsHost = {
     ...host,
     onOpen: () => {},
@@ -648,28 +648,31 @@ it('recognizes pi-ai retryable errors, and leaves a conversation that somebody r
   f.release()
 })
 
-it('lets reply:true board messages report their own failures, including during recovery', async () => {
-  const f = await fixture((transcript) =>
-    inputText(transcript) === 'fail' ? error() : fauxAssistantMessage('ok'),
-  )
-  const branch = await f.conversation('Messaged')
+it("continues a run that failed on the user's answer to a card", async () => {
+  const seen: string[] = []
+  const f = await fixture((transcript) => {
+    const text = inputText(transcript)
+    seen.push(text)
+    return text === 'fail' ? error(overloaded) : fauxAssistantMessage('recovered')
+  })
+  const branch = await f.conversation('Answered')
   await f.harness.commit(async (tx) => {
     ;(await tx.doc(Messages, ROOT_CONVERSATION_ID)).messages.push({
       id: 7,
-      from: f.ultimate,
+      from: 'user',
       to: branch,
       text: 'fail',
       at: 0,
       reply: true,
+      re: 6,
       state: 'delivered',
     })
   }, context)
-  await f.detach()
   await (await f.submit(branch, 'fail', 'board:7')).wait(context)
-  await f.reopen()
-  await f.harness.waitForIdle(context)
-  expect(await f.entries()).toHaveLength(0)
-  expect(await f.tasks()).toHaveLength(0)
+  await f.sleeping()
+  f.advance(60_000)
+  await until(async () => seen.length === 2)
+  expect(seen[1]).toMatch(/^Your previous run stopped with a provider error/)
 })
 
 it('reports a faulted message delivery to its sender, once', async () => {
@@ -1002,6 +1005,12 @@ it.each([
     undefined,
   ],
   ['Overloaded (529)', true, undefined],
+  // Two branches retried this for an hour before being handed to fresh ones (#1100481, #1111974).
+  [
+    "Claude Code request rewrite failed: Claude Code request has 190 user messages where Pi's history has 191",
+    false,
+    'This history does not map onto Claude Code’s request, so every retry fails the same way; switch this conversation to another model or hand its work to a fresh branch, and report the mismatch',
+  ],
   // A conversation pinned to a provider whose login was removed (rog, 2026-10-25).
   [
     'Provider is not configured: openrouter',
@@ -1016,4 +1025,59 @@ it.each([
 ] as const)('diagnoses %s', (text, temporary, hint) => {
   const message = error(text)
   expect(diagnose(text, message)).toEqual(hint ? { hint, temporary } : { temporary })
+})
+
+it('prunes receipts.tasks entries at or below highWater while keeping active receipts above it', async () => {
+  const ReceiptsDoc = defineDoc<{ highWater?: number; tasks: Record<string, true> }>({
+    kind: 'watchdog.receipts',
+    version: 1,
+    scope: 'conversation',
+    history: 'latest',
+    fork: 'initial',
+    checkpointWhen: () => false,
+    initial: () => ({ tasks: {} }),
+  })
+  const f = await fixture((transcript) => {
+    if (inputText(transcript).startsWith('[run failed]')) return fauxAssistantMessage('ok')
+    if (inputText(transcript) === 'fail') return error('boom')
+    return transcript.messages.at(-1)?.role === 'toolResult'
+      ? fauxAssistantMessage('done')
+      : fauxAssistantMessage([fauxToolCall('hold', {})], { stopReason: 'toolUse' })
+  })
+  const readReceipts = () => f.harness.snapshot(ReceiptsDoc, ROOT_CONVERSATION_ID, context)
+
+  const first = await f.conversation('First')
+  await (await f.submit(first, 'fail')).wait(context)
+  await until(async () => (await f.entries()).length === 1)
+  await f.harness.waitForIdle(context)
+  expect(Object.keys((await readReceipts())!.tasks)).toHaveLength(1)
+
+  await f.reopen()
+  await f.harness.waitForIdle(context)
+  expect((await readReceipts())!.tasks).toEqual({})
+
+  const blocker = await f.conversation('Blocker')
+  await f.submit(blocker, 'hold')
+  await until(async () => f.held())
+
+  const second = await f.conversation('Second')
+  await (await f.submit(second, 'fail')).wait(context)
+  await until(async () => (await f.entries()).length === 2)
+  const activeBeforeReopen = Object.keys((await readReceipts())!.tasks)
+  expect(activeBeforeReopen).toHaveLength(1)
+
+  await f.reopen()
+  const duringHold = (await readReceipts())!
+  expect(Object.keys(duringHold.tasks)).toEqual(activeBeforeReopen)
+  expect(Number(activeBeforeReopen[0])).toBeGreaterThan(duringHold.highWater!)
+  expect(await f.entries()).toHaveLength(2)
+
+  f.release()
+  await f.harness.waitForIdle(context)
+  await f.reopen()
+  await f.harness.waitForIdle(context)
+  const afterRelease = (await readReceipts())!
+  expect(afterRelease.tasks).toEqual({})
+  expect(afterRelease.highWater!).toBeGreaterThanOrEqual(Number(activeBeforeReopen[0]))
+  expect(await f.entries()).toHaveLength(2)
 })

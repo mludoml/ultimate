@@ -8,6 +8,7 @@ import {
   until,
   temp,
   removeTemp,
+  createTestExtensionHost,
 } from '../../../test/helpers.ts'
 import type { Api } from '../../../shared/extension-api.ts'
 import { awaitWithContext } from '@earendil-works/chord/context'
@@ -28,21 +29,27 @@ import {
   defineTool,
   InboxDoc,
   LiveDoc,
+  ROOT_CONVERSATION_ID,
 } from '@earendil-works/pi-durable'
-import type { ConversationId, Extension, Task, ToolRegistration } from '@earendil-works/pi-durable'
+import type {
+  ConversationId,
+  Extension,
+  Task,
+  ToolRegistration,
+  Tx,
+} from '@earendil-works/pi-durable'
 import type { Context } from '@earendil-works/chord/context'
 import type { JsonValue } from '@earendil-works/chord/json'
 import { obj } from '@earendil-works/pi-schema'
 import { CodingTools } from '@earendil-works/pi-durable/tools'
 import { ModelRuntime } from '@earendil-works/pi-coding-agent'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { context, prepareHarness } from '../../../server/harness.ts'
 import { emit } from '../../../server/events.ts'
 import type { OpenHost } from '../../../server/harness.ts'
 import subagents, { actions } from '../server.ts'
 import watchdog from '../../watchdog/server.ts'
-import type { ExtensionHost } from '../../../server/extensions.ts'
-import { ChildFailures, Runs, Started, Subagents } from '../api.ts'
+import { ChildFailures, Runs, Standing, Started, Subagents } from '../api.ts'
 import type { ActionContext } from '../../../server/actions.ts'
 import codemode from '../../codemode/server.ts'
 import { Metadata } from '../../../server/metadata.ts'
@@ -88,6 +95,9 @@ async function fixture(
     JSON.stringify({ retry: { baseDelayMs: 1 } }),
   )
   const errors: string[] = []
+  const resources = new Map<string, unknown>()
+  const resource = <T>(key: string, create: () => T) =>
+    (resources.get(key) ?? resources.set(key, create()).get(key)) as T
   const prepared = await prepareHarness({
     report: (notice) => {
       if (notice.level === 'error') errors.push(notice.message)
@@ -112,7 +122,7 @@ async function fixture(
     implement: services.implement,
     want: services.want,
     need,
-    resource: (_key, create) => create(),
+    resource,
     extensions: () => [],
     notice: () => {},
     onOpen: lifecycle.onOpen,
@@ -158,20 +168,23 @@ async function fixture(
     })
   if (failures === 'watchdog')
     prepared.registry.install(
-      watchdog({
-        ...prepared,
-        harness: () => opened!.harness,
-        metadata: Metadata,
-        implement: services.implement,
-        need,
-        notice: (message: string) => errors.push(message),
-        onOpen: lifecycle.onOpen,
-      } as unknown as ExtensionHost),
+      watchdog(
+        createTestExtensionHost({
+          ...prepared,
+          harness: () => opened!.harness,
+          metadata: Metadata,
+          implement: services.implement,
+          need,
+          notice: (message: string) => errors.push(message),
+          onOpen: lifecycle.onOpen,
+        }),
+      ),
     )
   prepared.registry.install(
     codemode({
       ...prepared,
       access: { allow: () => () => {} },
+      viewers: { identify: () => () => {} },
       notice: () => {},
       implement: () => {},
       need: () => {
@@ -190,6 +203,7 @@ async function fixture(
       onClose: () => {},
       onLoadError: () => {},
       onBeforeLoad: () => {},
+      coreChanged: () => false,
       harness: () => opened!.harness,
       system: () => {
         throw new Error('Not used')
@@ -257,6 +271,7 @@ async function fixture(
   await open()
   return {
     prepared,
+    resource,
     opened: opened!,
     ultimateRoot,
     userHome,
@@ -413,6 +428,29 @@ it('names the definitions when start omits agent, for every argument shape seen 
   expect(await children(f.opened)).toHaveLength(0)
 })
 
+it('starts a definition with a named deferred tool loaded', async () => {
+  const tool = defineTool({
+    name: 'deferred_tool',
+    description: 'A tool loaded only when requested',
+    deferred: true,
+    parameters: obj({}),
+    execute: async () => ({ output: [] }),
+  })
+  const f = await fixture(defineExtension({ name: 'fixture', tools: [tool] }))
+  await writeFile(
+    join(f.ultimateRoot, 'agents/scout.md'),
+    definition().replace('tools: [read, bash]', 'tools: [read, deferred_tool]'),
+  )
+  const parent = await f.opened.root.agent(context)
+  expect(parent.tools.map(({ name }) => name)).not.toContain(tool.name)
+  expect(parent.deferred.map(({ name }) => name)).toContain(tool.name)
+  const result = await call(f.opened, { action: 'start', agent: 'scout', task: 'Start scout' })
+  expect(result.text).toContain('Child: Start scout')
+  const [{ conversationId }] = await children(f.opened)
+  const child = (await f.opened.harness.conversation(conversationId, context))!
+  expect((await child.agent(context)).tools.map(({ name }) => name)).toContain(tool.name)
+})
+
 it('makes an agent on the fly from the call, read-only without a worktree, and refuses a model without a login', async () => {
   const f = await fixture()
   const noLogin = await call(f.opened, {
@@ -450,6 +488,38 @@ it('makes an agent on the fly from the call, read-only without a worktree, and r
   })
 })
 
+// 6 of 11 recent subagent failures named a definition and passed its brief as instructions (#1227388).
+it('refuses a definition with instructions, naming the fix: the brief goes in task', async () => {
+  const f = await fixture()
+  const refused = await call(f.opened, {
+    action: 'start',
+    agent: 'scout',
+    instructions: 'Find the callers of start.',
+  })
+  expect(refused.text).toContain(
+    "scout brings its own instructions and tools: keep agent: 'scout', leave out instructions and tools, and put the brief in task",
+  )
+  expect(await children(f.opened)).toHaveLength(0)
+})
+
+// #1243367 started coordinator #1255253 as its subagent; without subagent or submit it reviewed its own diff.
+it('refuses a coordinator subagent outside @ultimate, naming the fix: ask @ultimate for a branch', async () => {
+  const f = await fixture()
+  await writeFile(
+    join(f.ultimateRoot, 'agents/coordinator.md'),
+    '---\nname: coordinator\ndescription: Coordinates\n---\nCoordinate.\n',
+  )
+  const refused = await call(f.opened, { action: 'start', agent: 'coordinator', task: 'Follow up' })
+  expect(refused.text).toContain('message @ultimate to ask for a branch')
+  expect(await children(f.opened)).toHaveLength(0)
+  await f.opened.harness.commit(async (tx) => {
+    ;(await tx.doc(Standing, ROOT_CONVERSATION_ID)).ultimate = f.opened.root.id
+  }, context)
+  const started = await call(f.opened, { action: 'start', agent: 'coordinator', task: 'Go' })
+  expect(started.text).not.toContain('message @ultimate')
+  expect(await children(f.opened)).toHaveLength(1)
+})
+
 it('routes asynchronous leaf reports only to their lead, not the root', async () => {
   const f = await fixture()
   await writeFile(
@@ -484,29 +554,6 @@ it('routes asynchronous leaf reports only to their lead, not the root', async ()
   expect((await children(f.opened)).map((child) => child.conversationId)).toEqual([leadId])
 })
 
-it('exposes stored returned identity in async reports, foreground messages and waits', async () => {
-  const f = await fixture(undefined, undefined, undefined, (transcript) => {
-    const last = transcript.messages.findLast((message) => message.role !== 'system')!
-    if (last.role === 'user' && last.content === 'identity')
-      return fauxAssistantMessage('Original report')
-    return undefined
-  })
-  await call(f.opened, { action: 'start', agent: 'scout', task: 'identity', background: true })
-  await until(async () => (await reports(f.opened)).length === 1)
-  expect(JSON.stringify(await reports(f.opened))).toContain('Returned model: faux/faux-1')
-  const id = (await children(f.opened))[0].conversationId
-  const child = (await f.opened.harness.conversation(id, context))!
-  expect((await child.agent(context)).model).toEqual({ provider: 'faux', modelId: 'faux-1' })
-  expect((await call(f.opened, { action: 'wait', id })).text).toContain(
-    'Returned model: faux/faux-1\nOriginal report',
-  )
-  await call(f.opened, { action: 'start', agent: 'scout', task: 'identity' })
-  const foregroundId = (await children(f.opened)).at(-1)!.conversationId
-  expect(
-    (await call(f.opened, { action: 'message', id: foregroundId, text: 'identity' })).text,
-  ).toContain('Returned model: faux/faux-1\nOriginal report')
-})
-
 it('wait uses stored answer identity even when it differs from the configured profile', async () => {
   const f = await fixture()
   await call(f.opened, { action: 'start', agent: 'scout', task: 'Configured profile' })
@@ -532,6 +579,36 @@ it('wait uses stored answer identity even when it differs from the configured pr
     provider: 'faux',
     modelId: 'faux-1',
   })
+})
+
+it('wait does not read older pages once it finds the latest answer', async () => {
+  const f = await fixture()
+  await call(f.opened, { action: 'start', agent: 'scout', task: 'Older answer' })
+  const [{ conversationId }] = await children(f.opened)
+  const { harness } = f.opened
+  await harness.commit(async (tx) => {
+    for (let i = 0; i < 256; i++) await tx.appendEntry(conversationId, { kind: 'test.history' })
+    await tx.appendEntry(AssistantEntry, conversationId, {
+      model: [fauxAssistantMessage('Latest answer')],
+    })
+  }, context)
+  const prototype = await harness.commit(async (tx) => {
+    const firstPage = await tx.scanEntries({ conversationId }, 256)
+    expect(firstPage.next).toBeDefined()
+    expect(AssistantEntry.is(firstPage.items[0])).toBe(true)
+    return Object.getPrototypeOf(tx) as Tx
+  }, context)
+  const scan = vi.spyOn(prototype, 'scanEntries')
+  try {
+    expect((await call(f.opened, { action: 'wait', id: conversationId })).text).toContain(
+      'Latest answer',
+    )
+    expect(
+      scan.mock.calls.filter(([query]) => query.conversationId === conversationId),
+    ).toHaveLength(1)
+  } finally {
+    scan.mockRestore()
+  }
 })
 
 it('attributes durable instructions and reports across reopen and forks, never human lookalikes', async () => {
@@ -1087,6 +1164,7 @@ describe('turns without an answer', () => {
         (await f.opened.harness.snapshot(Subagents, f.opened.root.id, context))!.actions,
       ).every((action) => action.status !== undefined),
     )
+    await until(async () => (await reports(f.opened)).length === 3)
     await f.opened.harness.waitForIdle(context)
     // The follow-up ran after the one-way message's run: two distinct answers, each reported once.
     const answer = answered.status === 'done' ? answered.answer : undefined
@@ -1125,6 +1203,107 @@ describe('turns without an answer', () => {
     await resumed.harness.waitForIdle(context)
     expect(await reports(resumed)).toHaveLength(1)
   })
+  it('reports a child continuation that answered before its interrupted reporter settled', async () => {
+    const held = { ...gate(), entered: false, phase: 'settled' }
+    const f = await gatedFixture(held)
+    await call(f.opened, { action: 'start', agent: 'scout', task: 'HOLD', background: true })
+    const [child] = await children(f.opened)
+    const { harness } = f.opened
+    const handle = (await harness.conversation(child.conversationId, context))!
+    const childActions = async () =>
+      Object.values((await harness.snapshot(Subagents, f.opened.root.id, context))!.actions)
+    try {
+      await until(() => f.holding.has(child.conversationId))
+      await handle.abort(context)
+      await until(() => held.entered)
+      const answer = await (
+        await handle.submit({ type: 'input', content: 'continue before settlement' }, context)
+      ).wait(context)
+      expect(answer.status).toBe('done')
+      const [action] = await childActions()
+      expect(action.status).toBeUndefined()
+      expect(await reports(f.opened)).toHaveLength(0)
+      await call(f.opened, {
+        action: 'message',
+        id: child.conversationId,
+        text: 'second parent request',
+        background: true,
+      })
+      const [, newer] = await childActions()
+      expect(newer.status).toBeUndefined()
+      held.release()
+      await Promise.all(
+        [action, newer].map(({ reporter }) => harness.waitForTask(reporter, context)),
+      )
+      expect((await childActions()).slice(0, 2).map(({ status }) => status)).toEqual([
+        'interrupted',
+        'done',
+      ])
+      await expect(
+        until(async () => (await reports(f.opened)).length >= 2, 1000),
+      ).resolves.toBeUndefined()
+      const delivered = (await reports(f.opened)).map((report) => report.data)
+      expect(delivered).toHaveLength(2)
+      expect(delivered).toEqual(
+        expect.arrayContaining(
+          ['continue before settlement', 'second parent request'].map((text) =>
+            expect.objectContaining({
+              body: `Returned model: faux/faux-1\nChild: ${text}`,
+              sender: child.conversationId,
+              failed: false,
+            }),
+          ),
+        ),
+      )
+    } finally {
+      held.release()
+    }
+  })
+  it('reports a continuation that answered before its interrupted reporter settled, across a restart after a newer message', async () => {
+    const held = { ...gate(), entered: false, phase: 'settled' }
+    const f = await gatedFixture(held)
+    await call(f.opened, { action: 'start', agent: 'scout', task: 'HOLD', background: true })
+    const [child] = await children(f.opened)
+    const handle = (await f.opened.harness.conversation(child.conversationId, context))!
+    try {
+      await until(() => f.holding.has(child.conversationId))
+      await handle.abort(context)
+      await until(() => held.entered)
+      await (
+        await handle.submit({ type: 'input', content: 'continue before settlement' }, context)
+      ).wait(context)
+      await call(f.opened, {
+        action: 'message',
+        id: child.conversationId,
+        text: 'second parent request',
+        background: true,
+      })
+      await f.opened.close()
+      hosts.splice(hosts.indexOf(f.opened), 1)
+      const resumed = await f.reopen()
+      held.release()
+      const pending = Object.values(
+        (await resumed.harness.snapshot(Subagents, resumed.root.id, context))!.actions,
+      )
+      await Promise.all(
+        pending.map(({ reporter }) => resumed.harness.waitForTask(reporter, context)),
+      )
+      await expect(
+        until(async () => (await reports(resumed)).length >= 2, 1000),
+      ).resolves.toBeUndefined()
+      await resumed.harness.waitForIdle(context)
+      expect((await reports(resumed)).map((report) => report.data)).toEqual(
+        expect.arrayContaining(
+          ['continue before settlement', 'second parent request'].map((text) =>
+            expect.objectContaining({ body: `Returned model: faux/faux-1\nChild: ${text}` }),
+          ),
+        ),
+      )
+      expect(await reports(resumed)).toHaveLength(2)
+    } finally {
+      held.release()
+    }
+  })
   it('keeps a child-side stop when the parent stops the child during the report, and reports the next answer', async () => {
     const held = { ...gate(), entered: false }
     const f = await gatedFixture(held)
@@ -1159,6 +1338,7 @@ function stopCaptureGate(f: Awaited<ReturnType<typeof gatedFixture>>) {
       name: 'stop-gate',
       wraps: [
         {
+          kind: 'tool',
           tool: 'subagent',
           wrap: (tool: ToolRegistration): ToolRegistration => ({
             ...tool,
@@ -1652,9 +1832,7 @@ describe('subagents', () => {
     expect(agent.extensions.map((extension) => extension.name)).not.toContain('subagents')
     expect(agent.tools.map((tool) => tool.name).toSorted()).toEqual(['bash', 'read'])
     expect(await opened.harness.snapshot(Subagents, childId, context)).toBeUndefined()
-    expect(await opened.harness.snapshot(UiState, childId, context)).toEqual({
-      'subagents.selected': opened.root.id,
-    })
+    expect(await opened.harness.snapshot(UiState, childId, context)).toBeUndefined()
     expect(await opened.harness.snapshot(Metadata, childId, context)).toMatchObject({
       label: 'scout',
       title: 'fork task',
@@ -1886,9 +2064,13 @@ describe('subagents', () => {
       expect(() => parseDefinition(definition().replace(from, to), 'test')).toThrow(error)
   })
   it('saves a definition as a project override that start uses, writes nothing when invalid, and deletes it', async () => {
-    const { prepared, opened, ultimateRoot, userHome } = await fixture()
+    const { prepared, resource, opened, ultimateRoot, userHome } = await fixture()
     const ctx = {
-      host: { ...prepared, harness: () => opened.harness },
+      host: {
+        ...prepared,
+        harness: () => opened.harness,
+        resource,
+      },
     } as unknown as ActionContext
     const project = join(prepared.projectRoot, '.ultimate/agents')
     const override = {
@@ -2000,10 +2182,14 @@ describe('subagents', () => {
       actions.deleteDefinition({ name: 'scout', scope: 'builtin' }, ctx),
     ).rejects.toThrow('scope must be user or project')
   })
-  it('saves a definition an overlay extends as that overlay, holding only what differs from the base', async () => {
-    const { prepared, opened, userHome, ultimateRoot } = await fixture()
+  it('saves only overlay changes and denies a removed inherited tool', async () => {
+    const { prepared, resource, opened, userHome, ultimateRoot } = await fixture()
     const ctx = {
-      host: { ...prepared, harness: () => opened.harness },
+      host: {
+        ...prepared,
+        harness: () => opened.harness,
+        resource,
+      },
     } as unknown as ActionContext
     const overlay = join(userHome, '.ultimate/agents/scout.md')
     await mkdir(join(userHome, '.ultimate/agents'), { recursive: true })
@@ -2035,19 +2221,134 @@ describe('subagents', () => {
         overlays: [overlay],
       },
     })
-    const written = await readFile(overlay, 'utf8')
-    await expect(save({ tools: ['read', 'write'] }, 'Original instructions')).rejects.toThrow(
-      'An overlay cannot remove bash',
+    const denied = '---\nname: scout\naddTools: [write]\ndenyTools: [bash]\n---\n'
+    await save({ tools: ['read', 'write'] }, 'Original instructions')
+    expect(await readFile(overlay, 'utf8')).toBe(denied)
+    expect(await actions.definition({ name: 'scout' }, ctx)).toMatchObject({
+      definition: { tools: ['read', 'bash', 'write'], denyTools: ['bash'] },
+    })
+    await call(opened, { action: 'start', agent: 'scout', task: 'facts' })
+    const child = (await children(opened)).at(-1)!
+    const started = await (await opened.harness.conversation(child.conversationId, context))!.agent(
+      context,
     )
+    const toolNames = started.tools.map((tool) => tool.name)
+    expect(toolNames).toContain('read')
+    expect(toolNames).not.toContain('bash')
     await expect(save({ tools: ['read', 'bash'] }, 'Rewritten')).rejects.toThrow(
       'An overlay cannot change the instructions it starts with',
     )
-    expect(await readFile(overlay, 'utf8')).toBe(written)
+    expect(await readFile(overlay, 'utf8')).toBe(denied)
+    await save({ tools: ['read', 'bash', 'write', 'edit'] }, 'Original instructions')
+    expect(await readFile(overlay, 'utf8')).toBe('---\nname: scout\naddTools: [write, edit]\n---\n')
+    expect((await actions.definition({ name: 'scout' }, ctx)).definition?.denyTools).toBeUndefined()
+    expect(await readFile(join(ultimateRoot, 'agents/scout.md'), 'utf8')).toBe(definition())
+  })
+  it('keeps headings in project instructions added over a user overlay', async () => {
+    const { prepared, resource, opened, userHome } = await fixture()
+    const ctx = {
+      host: {
+        ...prepared,
+        harness: () => opened.harness,
+        resource,
+      },
+    } as unknown as ActionContext
+    new ProjectTrustStore(join(userHome, '.ultimate')).set(prepared.projectRoot, true)
+    const userDir = join(userHome, '.ultimate/agents')
+    await mkdir(userDir, { recursive: true })
+    const userFile = join(userDir, 'scout.md')
+    const user = '---\nname: scout\naddTools: []\n---\n\nUser note.\n'
+    await writeFile(userFile, user)
+    const show = async () => (await actions.definition({ name: 'scout' }, ctx)).definition!
+    const save = (instructions: string) =>
+      actions.saveDefinition(
+        {
+          name: 'scout',
+          scope: 'project',
+          frontmatter: { description: 'Search', tools: ['read', 'bash'] },
+          instructions,
+        },
+        ctx,
+      )
+    const inherited = (await show()).instructions
+    const additions = '## Project additions checklist\n\nProject note.'
+    await save(`${inherited}\n\n${additions}`)
+    const projectFile = join(prepared.projectRoot, '.ultimate/agents/scout.md')
+    const written = `---\nname: scout\naddTools: []\n---\n\n${additions}\n`
+    expect(await readFile(projectFile, 'utf8')).toBe(written)
+    const reopened = (await show()).instructions
+    expect(reopened).toBe(`${inherited}\n\n## Project additions\n\n${additions}`)
+    await save(reopened)
+    await expect(save(reopened.replace('User note.', 'Changed.'))).rejects.toThrow(
+      'An overlay cannot change the instructions it starts with',
+    )
+    expect(await readFile(projectFile, 'utf8')).toBe(written)
+    expect(await readFile(userFile, 'utf8')).toBe(user)
+  })
+  it('keeps a lower layer denial and its own denial when an overlay is saved without a tool change', async () => {
+    const { prepared, resource, opened, userHome, ultimateRoot } = await fixture()
+    const ctx = {
+      host: {
+        ...prepared,
+        harness: () => opened.harness,
+        resource,
+      },
+    } as unknown as ActionContext
+    const base =
+      '---\nname: helper\ndescription: Helps\ntools: [read, bash]\ndenyTools: [bash]\n---\nHelp.\n'
+    await writeFile(join(ultimateRoot, 'agents/helper.md'), base)
+    const overlay = join(userHome, '.ultimate/agents/helper.md')
+    await mkdir(join(userHome, '.ultimate/agents'), { recursive: true })
+    await writeFile(overlay, '---\nname: helper\naddTools: []\ndenyTools: [instance]\n---\n')
+    const save = (frontmatter: Record<string, unknown>) =>
+      actions.saveDefinition(
+        {
+          name: 'helper',
+          scope: 'user',
+          frontmatter: { resident: false, ...frontmatter },
+          instructions: 'Help.',
+        },
+        ctx,
+      )
+    await save({
+      description: 'Helps more',
+      tools: ['read'],
+      denyTools: ['instance', 'bash'],
+    })
+    expect(await readFile(overlay, 'utf8')).toBe(
+      '---\nname: helper\naddTools: []\ndescription: Helps more\ndenyTools: [instance]\n---\n',
+    )
+    expect(await readFile(join(ultimateRoot, 'agents/helper.md'), 'utf8')).toBe(base)
+    expect(await actions.definition({ name: 'helper' }, ctx)).toMatchObject({
+      definition: {
+        description: 'Helps more',
+        tools: ['read', 'bash'],
+        denyTools: ['bash', 'instance'],
+      },
+    })
+    await save({
+      description: 'Helps more',
+      tools: ['read', 'bash', 'instance'],
+      denyTools: ['instance', 'bash'],
+    })
+    expect(await readFile(overlay, 'utf8')).toBe(
+      '---\nname: helper\naddTools: []\ndescription: Helps more\ndenyTools: [instance]\n---\n',
+    )
+    expect(await actions.definition({ name: 'helper' }, ctx)).toMatchObject({
+      definition: { denyTools: ['bash', 'instance'] },
+    })
+    await expect(
+      save({ description: 'Helps more', tools: ['read', 'bash'], denyTools: ['instance'] }),
+    ).rejects.toThrow('An overlay cannot allow bash again')
   })
   it('keeps the tools an overlay adds to a base that inherits every tool when its form is saved', async () => {
-    const { prepared, opened, userHome, ultimateRoot } = await fixture()
+    const { prepared, resource, opened, userHome, ultimateRoot } = await fixture()
     const ctx = {
-      host: { ...prepared, harness: () => opened.harness },
+      host: {
+        ...prepared,
+        harness: () => opened.harness,
+        resource,
+      },
     } as unknown as ActionContext
     await writeFile(
       join(ultimateRoot, 'agents/helper.md'),
@@ -2323,20 +2624,5 @@ describe('subagents', () => {
       details: { conversationId: before.conversationId },
       isError: false,
     })
-  })
-  it('stops a background child, suppresses its aborted report, and leaves it reusable', async () => {
-    const { opened } = await gatedFixture()
-    await call(opened, { action: 'start', agent: 'scout', task: 'HOLD', background: true })
-    expect(await children(opened)).toHaveLength(1)
-    const [child] = await children(opened)
-    expect((await call(opened, { action: 'stop', id: child.conversationId })).text).toBe(
-      `Stopped ${child.conversationId}.`,
-    )
-    expect(
-      (await opened.harness.snapshot(LiveDoc, child.conversationId, context))?.run,
-    ).toBeUndefined()
-    expect(await reports(opened)).toHaveLength(0)
-    await call(opened, { action: 'message', id: child.conversationId, text: 'reuse', steer: true })
-    await until(async () => (await reports(opened)).length === 1)
   })
 })

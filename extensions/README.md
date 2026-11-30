@@ -8,7 +8,7 @@ existing extension and change it, then open only the [topic](#topics) you need:
 
 - A full-screen app with the agent docked beside it, or server data in the UI (actions):
   [the Commits example](../docs/extensions/example-app.md).
-- A surface made of the shell's own parts: `agent`. A status-line item: `status-line`.
+- A surface made of the shell's own parts: `agent`. A status-line item: `status-line`. A conversation panel with its own fork and composer: [`side-chat`](side-chat/README.md).
 - Tool renderers (diffs, terminals, images): `coding-tools`, `browser`, `instance`.
 - A right-panel tab: `info` (key/value sections), `tasks`, `subagents`.
 - Toolbar buttons, dialogs, commands, a popover: `models`.
@@ -68,7 +68,7 @@ No restart or manual reload.
   `api.ts` on the server or its `refs.ts` or `ui.solid.tsx` in the browser. Lint enforces these boundaries.
 - Shared pure helpers live in the top-level `lib/`, not in another extension: `exec.ts` (run a program), `git.ts`
   (git and isolation checks), `json-file.ts` (read, atomic write, serialised update), `settings.ts`, `secrets.ts`
-  (read-only), `cloud.ts` (the user's cloud settings), `project-identity.ts` (a project's GitHub key), `entries.ts`
+  (read-only), `cloud.ts` (the user's cloud settings), `project-identity.ts` (a project's GitHub key), `entries.shared.ts`
   (`isInput`) and `agents.ts` (agent definitions and their discovery). Import them freely; they reload with the
   extensions that import them. `lib/` holds no state and imports no extension or `web/` code; only `agents.ts` reads
   the core project trust decision at runtime.

@@ -1,10 +1,10 @@
 import { createAgent } from '@ui-sdk/solid/agent'
-import { flush } from 'solid-js'
+import { createSignal, flush } from 'solid-js'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { expectDistinctAgentNames } from '../../../../test/web/agent-names.ts'
 import { FakeSource, fakeSubscriptions } from '../../../../test/web/fake-source.ts'
 import { renderSolid } from '../../../../test/web/solid-dom-setup.ts'
-import { parseConversationId } from '../../../../lib/ids.ts'
+import { parseConversationId } from '../../../../lib/ids.shared.ts'
 import type { ModelsResponse, StreamedView } from '../../../../shared/protocol.ts'
 
 const harness = vi.hoisted(() => ({
@@ -38,10 +38,11 @@ vi.mock('../../../../web/src/sdk/client.ts', async () => {
 import { actions, currentContext } from '../../../../web/src/sdk/actions.ts'
 import { store } from '../../../../web/src/sdk/client.ts'
 import { ConversationScope } from '../../../../web/src/sdk/solid.ts'
+import { writerNow } from '../../../../web/src/sdk/writer.ts'
 import { LoginDialog } from '../../login.solid.tsx'
 import { ModelPicker } from '../../picker.solid.tsx'
-import { ModelButton, ThinkingButton } from '../../toolbar.solid.tsx'
-import { openLogin } from '../../state.ts'
+import { ModelControl, PickControl } from '../../toolbar.solid.tsx'
+import { openLogin } from '../../state.web.ts'
 import models from '../../web.solid.tsx'
 
 const agent = createAgent()
@@ -143,44 +144,46 @@ const writes = () =>
     ]
   })
 
-it('keeps the picked effort pending and ignores a quick second choice', async () => {
+it('keeps the picked effort pending across closing the popover, then shows its failure', async () => {
   const pending = Promise.withResolvers<Response>()
   const respond = harness.fetch.getMockImplementation()!
   harness.fetch.mockImplementation((url, init) =>
     typeof url === 'string' && url.endsWith('/configure') ? pending.promise : respond(url, init),
   )
-  const page = renderSolid(() => <ThinkingButton />)
-  expect(await act('Thinking level', 'setOpen', true)).toMatchObject({ ok: true })
-  const high = page.querySelector<HTMLButtonElement>('[aria-label="high effort"]')!
-  const low = page.querySelector<HTMLButtonElement>('[aria-label="low effort"]')!
-  const off = page.querySelector<HTMLButtonElement>('[aria-label="off effort"]')!
-  expect(off.getAttribute('aria-current')).toBe('true')
-  expect(high.getAttribute('aria-current')).toBeNull()
-  high.click()
-  low.click()
+  const page = renderSolid(() => <ModelControl />)
   await sync()
-  expect(high.hasAttribute('data-pending')).toBe(true)
-  expect(low.disabled).toBe(true)
-  expect(off.disabled).toBe(true)
-  low.click()
+  expect(await act('Model and thinking', 'setOpen', true)).toMatchObject({ ok: true })
+  const level = (name: string) =>
+    page.querySelector<HTMLButtonElement>(`[aria-label="${name} effort"]`)!
+  expect(level('off').hasAttribute('data-checked')).toBe(true)
+  level('high').click()
+  await sync()
+  expect(await act('Model and thinking', 'setOpen', false)).toMatchObject({ ok: true })
+  expect(await act('Model and thinking', 'setOpen', true)).toMatchObject({ ok: true })
+  expect(level('low').hasAttribute('data-disabled')).toBe(true)
+  level('low').click()
   await sync()
   expect(writes()).toEqual([
     { path: '/api/conversations/1/configure', body: { thinkingLevel: 'high' }, source: 'person' },
   ])
-  pending.resolve(Response.json({ ok: true }))
+  pending.resolve(Response.json({ error: 'refused' }, { status: 500 }))
   await sync()
-  expect(page.querySelector('[aria-label="high effort"]')).toBeNull()
+  expect(level('low').hasAttribute('data-disabled')).toBe(false)
+  expect(level('off').hasAttribute('data-checked')).toBe(true)
+  expect(page.querySelector('.text-error')?.textContent).toContain('refused')
 })
 
 it('lets an agent pick a model and a family by name, recording both writes as the agent', async () => {
   const container = renderSolid(() => (
     <>
-      <ModelButton />
+      <ModelControl />
       <ModelPicker />
     </>
   ))
   await sync()
-  expect(await act('Open the model picker', 'press')).toMatchObject({ ok: true })
+  expect(await act('Model and thinking', 'setOpen', true)).toMatchObject({ ok: true })
+  await expectDistinctAgentNames(agent)
+  expect(await act('Pick another model', 'press')).toMatchObject({ ok: true })
   await expectDistinctAgentNames(agent)
   expect(container.querySelector('[data-highlighted][role="option"]')?.textContent).toContain(
     'atlas',
@@ -190,8 +193,8 @@ it('lets an agent pick a model and a family by name, recording both writes as th
     'orion',
   )
   expect(await act('Search model catalog', 'run', 'faux/orion')).toMatchObject({ ok: true })
-  expect(await act('Open the model picker', 'press')).toMatchObject({ ok: true })
-  expect(await act('Search model catalog', 'run', 'Review')).toMatchObject({ ok: true })
+  expect(await act('Model and thinking', 'setOpen', true)).toMatchObject({ ok: true })
+  expect(await act('Review family', 'press')).toMatchObject({ ok: true })
   expect(writes()).toEqual([
     {
       path: '/api/conversations/1/configure',
@@ -221,8 +224,7 @@ it('targets the side chat from thinking controls and the picker, including after
   const container = renderSolid(() => (
     <>
       <ConversationScope value={side}>
-        <ModelButton />
-        <ThinkingButton />
+        <ModelControl />
       </ConversationScope>
       <ModelPicker />
       <LoginDialog />
@@ -232,18 +234,18 @@ it('targets the side chat from thinking controls and the picker, including after
     await sync()
     server.of(side, true)!.send('view', view(side, 'orion', 'low'))
     await sync()
-    expect(container.querySelector('[aria-label="Open the model picker"]')?.textContent).toContain(
-      'orion',
+    expect(container.querySelector('[aria-label="Model and thinking"]')?.textContent).toContain(
+      'orion·low',
     )
-    expect(await act('Thinking level', 'setOpen', true)).toMatchObject({ ok: true })
+    expect(await act('Model and thinking', 'setOpen', true)).toMatchObject({ ok: true })
     await expectDistinctAgentNames(agent)
-    expect(await act('high effort', 'press')).toMatchObject({ ok: true })
+    expect(await act('Thinking level', 'setValue', 'high')).toMatchObject({ ok: true })
     const cycle = models.commands!.find((command) => command.id === 'model.thinking.cycle')!
     expect(cycle).toMatchObject({ keys: 'shift+tab', whileTyping: true })
     await cycle.run(currentContext(side))
     await cycle.run(currentContext())
 
-    expect(await act('Open the model picker', 'press')).toMatchObject({ ok: true })
+    expect(await act('Pick another model', 'press')).toMatchObject({ ok: true })
     expect(await act('Search model catalog', 'run', 'accounts/login')).toMatchObject({ ok: true })
     expect(await act('Faux credentials (API key, faux)', 'press')).toMatchObject({ ok: true })
     server.of(1)!.send('doc', {
@@ -285,6 +287,50 @@ it('targets the side chat from thinking controls and the picker, including after
   } finally {
     release()
   }
+})
+
+it('a pick kept outside any conversation offers only families and writes through pickFamily', async () => {
+  const picked: object[] = []
+  const [ref, setRef] = createSignal({ provider: 'faux', modelId: 'orion' })
+  const [family, setFamily] = createSignal<string>()
+  let refuse = true
+  const pick = {
+    name: 'Next',
+    ref,
+    thinking: () => 'low' as const,
+    family,
+    pickFamily: async (name: string) => {
+      picked.push({ name, by: writerNow() })
+      if (refuse) throw new Error('save refused')
+      setFamily(name)
+      setRef({ provider: 'faux', modelId: 'atlas' })
+    },
+  }
+  const container = renderSolid(() => (
+    <>
+      <ModelControl />
+      <PickControl pick={pick} />
+      <ModelPicker />
+    </>
+  ))
+  await sync()
+  const chip = () => container.querySelector('[aria-label="Next model"]')
+  expect(chip()?.textContent).toContain('orion·low')
+  expect(await act('Next model', 'setOpen', true)).toMatchObject({ ok: true })
+  await expectDistinctAgentNames(agent)
+  expect(container.querySelector('[aria-label="Pick another model"]')).toBeNull()
+  expect(container.querySelector('[aria-label="Thinking level"]')).toBeNull()
+  expect(await act('Review family', 'press')).toMatchObject({ ok: true })
+  expect(container.textContent).toContain('save refused')
+  expect(chip()?.textContent).toContain('orion·low')
+  refuse = false
+  expect(await act('Review family', 'press')).toMatchObject({ ok: true })
+  expect(picked).toEqual([
+    { name: 'Review', by: 'agent' },
+    { name: 'Review', by: 'agent' },
+  ])
+  expect(writes()).toEqual([])
+  expect(chip()?.textContent).toContain('Review·low')
 })
 
 it('lets an agent start a provider login and answer a streamed secret prompt without reading it', async ({

@@ -1,5 +1,11 @@
 import { expect, it } from 'vitest'
-import { admit, deviceOf, loopbackAuthority, loopbackOrigin } from '../server/request-security.ts'
+import {
+  admit,
+  deviceOf,
+  loopbackAuthority,
+  loopbackOrigin,
+  writerDevice,
+} from '../server/request-security.ts'
 
 it.each(['127.0.0.1', 'localhost', '[::1]', 'ultimate.localhost', 'preview.ultimate.localhost'])(
   'admits direct loopback host and origin %s on the listening port',
@@ -63,6 +69,16 @@ it('labels a request by its browser, with the Tailscale login only behind Serve'
   expect(deviceOf({})).toEqual({ device: 'desktop other' })
 })
 
+it("names a writer's login only when the page says a person made the request", () => {
+  const serve = { 'tailscale-user-login': 'me@example.com', 'x-forwarded-for': '100.64.0.2' }
+  expect(writerDevice(serve).login).toBe('me@example.com')
+  expect(writerDevice({ ...serve, 'x-ultimate-source': 'agent' })).toEqual({
+    device: 'desktop other',
+    address: '100.64.0.2',
+  })
+  expect(writerDevice({ ...serve, 'x-ultimate-source': 'app' }).login).toBeUndefined()
+})
+
 it('keeps only the tailnet address Serve forwarded', () => {
   const address = (forwarded: string) =>
     deviceOf({ 'x-forwarded-for': forwarded, 'tailscale-user-login': 'me@example.com' }).address
@@ -74,4 +90,22 @@ it('keeps only the tailnet address Serve forwarded', () => {
   expect(address('100.64.0.9, 192.168.1.5')).toBeUndefined()
   for (const outside of ['127.0.0.1', '192.168.1.5', '100.128.0.1', '::1', 'not-an-ip', ''])
     expect(address(outside)).toBeUndefined()
+})
+
+it('refuses another site’s no-cors request to loopback, which carries no Origin, but lets it navigate', async () => {
+  const host = '127.0.0.1:4799'
+  const from = (site: string, mode: string, dest: string, url = '/api/events') =>
+    admit(
+      {
+        method: 'GET',
+        url,
+        headers: { host, 'sec-fetch-site': site, 'sec-fetch-mode': mode, 'sec-fetch-dest': dest },
+      },
+      '4799',
+      new Set(),
+    )
+  expect(await from('cross-site', 'no-cors', 'script')).toBe(false)
+  expect(await from('same-site', 'no-cors', 'image')).toBe(false)
+  expect(await from('cross-site', 'navigate', 'document', '/')).toBe(true)
+  expect(await from('same-origin', 'cors', 'empty')).toBe(true)
 })

@@ -10,6 +10,7 @@ import {
   useConnection,
   useConversations,
   useDocOf,
+  useEnabled,
   useEvents,
   useExtensionUiState,
   usePageVisible,
@@ -19,18 +20,20 @@ import { OverviewDoc } from '../conversations/refs.ts'
 import type { OverviewRow } from '../conversations/types.ts'
 import { Branched } from '../lineage/refs.ts'
 import { MessagesDoc } from '../messages/refs.ts'
+import type { OpenAiVoice } from '../read-aloud/refs.ts'
+import { speech } from '../read-aloud/ui.solid.tsx'
 import { StandingDoc } from '../subagents/refs.ts'
 import { CheckRan, SubmissionLanded } from '../workspaces/refs.ts'
-import { tracker } from './agents.ts'
-import * as conductor from './conductor.ts'
-import { listener } from './cues.ts'
-import type { Cue, Sound } from './cues.ts'
-import { spoken } from './narration.ts'
-import type { Line } from './narration.ts'
+import { tracker } from './agents.web.ts'
+import * as conductor from './conductor.web.ts'
+import { listener } from './cues.web.ts'
+import type { Cue, Sound } from './cues.web.ts'
+import { spoken } from './narration.web.ts'
+import type { Line } from './narration.web.ts'
 import { SayAction } from './refs.ts'
-import { speaker } from './speaker.ts'
-import * as tones from './tones.ts'
-import { variantOf } from './variants.ts'
+import { speaker } from './speaker.web.ts'
+import * as tones from './tones.web.ts'
+import { variantOf } from './variants.web.ts'
 
 const eventClaimKey = 'ultimate.sounds.played'
 const reconnectCatchUpMs = 3000
@@ -50,18 +53,30 @@ async function claimPlayableCues(cues: readonly Cue[]) {
   })
 }
 
-async function sayLine(line: Line) {
+async function sayLine(line: Line, voice: OpenAiVoice | undefined) {
   if (!line.text) return tones.play(line.sound)
-  const { audio } = await api.action(SayAction, { text: line.text }).catch((error: unknown) => {
-    console.warn('Narrator voice failed', error)
-    return { audio: null }
-  })
+  const { audio } = await api
+    .action(SayAction, { text: line.text, ...(voice ? { voice } : {}) })
+    .catch((error: unknown) => {
+      console.warn('Narrator voice failed', error)
+      return { audio: null }
+    })
   const pcm = audio ? Uint8Array.from(atob(audio), (c) => c.charCodeAt(0)).buffer : undefined
   await tones.say(line.sound, line.text, pcm)
 }
 
 function resumeSwitchedNarrator() {
-  const narrate = speaker(sayLine, sessionStorage)
+  const readAloudOn = useEnabled('read-aloud')
+  const narrate = speaker(
+    (line) =>
+      sayLine(
+        line,
+        readAloudOn() && (speech.voice() === 'openai' || !speech.voiced())
+          ? speech.openaiVoice()
+          : undefined,
+      ),
+    sessionStorage,
+  )
   narrate.resume(Boolean(switched))
   return narrate.add
 }

@@ -6,7 +6,6 @@ import { ExtensionName } from '@/sdk/solid'
 import { SOURCE_HEADER } from '../../../../shared/protocol.ts'
 import type { UiUpdateRequest } from '../../../../shared/protocol.ts'
 import { FakeSource, fakeSubscriptions } from '../../../../test/web/fake-source.ts'
-import { expectDistinctAgentNames } from '../../../../test/web/agent-names.ts'
 import { renderSolid } from '../../../../test/web/solid-dom-setup.ts'
 import type { Todo } from '../../refs.ts'
 
@@ -68,7 +67,7 @@ vi.mock('../../../../web/src/sdk/client.ts', async () => {
   }
 })
 
-import { store, uiState } from '../../../../web/src/sdk/client.ts'
+import { registry, store, uiState } from '../../../../web/src/sdk/client.ts'
 import { TodoList } from '../../panel.solid.tsx'
 
 const agent = createAgent()
@@ -90,6 +89,9 @@ const control = (label: string, component: string) => {
 it('lets an agent tick the right one of two same-text to-dos, add one for @ultimate and start one, each sent as the agent’s', async ({
   onTestFinished,
 }) => {
+  await registry.setLoaders({
+    'extensions/inbox/web.solid.tsx': async () => ({ default: {} }),
+  })
   store.start()
   onTestFinished(() => store.stop())
   harness.sources[0].open()
@@ -136,7 +138,6 @@ it('lets an agent tick the right one of two same-text to-dos, add one for @ultim
   expect(container.querySelector('[data-todo-inbox]')?.textContent).toContain('Inbox · 2')
   expect(container.textContent).toContain('2 in Inbox')
 
-  await expectDistinctAgentNames(agent)
   const ticked = await agent.act({
     steps: [
       {

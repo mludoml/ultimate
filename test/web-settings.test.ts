@@ -53,6 +53,7 @@ test('a settings save rebuilds the web UI only when it changes which extensions 
         off: () => {},
       } as never),
     before: async () => {},
+    held: () => false,
     pages: rebuildRequested,
     changed: () => {},
     notice: (message) => expect.fail(message),
@@ -65,7 +66,7 @@ test('a settings save rebuilds the web UI only when it changes which extensions 
   await save({ fast: true, model: 'other/model' })
   expect(rebuildRequested).not.toHaveBeenCalled()
 
-  await save({ fast: true, extensions: { enable: ['wire'] } })
+  await save({ fast: true, extensions: { enable: ['sounds'] } })
   expect(rebuildRequested).toHaveBeenCalledOnce()
   await web.close()
 })
@@ -79,7 +80,7 @@ test('rebuilds when the settings a build read go back to the published set befor
   const ultimateRoot = fileURLToPath(new URL('..', import.meta.url)).slice(0, -1)
   const projectRoot = join(root, 'project')
   const published = {}
-  const other = { extensions: { enable: ['wire'] } }
+  const other = { extensions: { enable: ['sounds'] } }
   await writeFile(settingsFile, JSON.stringify(published))
   const publishedFacets = await webFacets(ultimateRoot, projectRoot, userHome)
   await writeFile(settingsFile, JSON.stringify(other))
@@ -114,7 +115,8 @@ test('rebuilds when the settings a build read go back to the published set befor
     }
     await mkdir(request.outDir, { recursive: true })
     await writeFile(join(request.outDir, 'index.html'), `<head></head>build ${current}`)
-    return { stdout: JSON.stringify({ inputs: [] }), stderr: '' }
+    await writeFile(request.resultFile, JSON.stringify({ inputs: [] }))
+    return { stdout: '', stderr: '' }
   })
   vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
   let change: ((file: string) => Promise<void> | void) | undefined
@@ -132,6 +134,7 @@ test('rebuilds when the settings a build read go back to the published set befor
         off: () => {},
       } as never),
     before: async () => {},
+    held: () => false,
     pages: () => 1,
     changed: () => {},
     notice: (message) => expect.fail(message),

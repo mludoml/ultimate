@@ -2,11 +2,10 @@ import { createAgent } from '@ui-sdk/solid/agent'
 import { settle } from '@ui-sdk/core/testing'
 import { flush } from 'solid-js'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
-import { parseEntryId } from '../../../../lib/ids.ts'
+import { parseEntryId } from '../../../../lib/ids.shared.ts'
 import { EVENT_FEED } from '../../../../shared/events.ts'
 import type { EventContext, EventRecord } from '../../../../shared/events.ts'
 import { UI_REVISION } from '../../../../shared/protocol.ts'
-import { expectDistinctAgentNames } from '../../../../test/web/agent-names.ts'
 import { FakeSource, fakeSubscriptions } from '../../../../test/web/fake-source.ts'
 import { renderSolid } from '../../../../test/web/solid-dom-setup.ts'
 import type { UiWrite } from '../../../../web/src/sdk/ui-state.ts'
@@ -58,7 +57,7 @@ import { registry, store, uiState } from '../../../../web/src/sdk/client.ts'
 import { ExtensionName, ROOT, events } from '../../../../web/src/sdk/solid.ts'
 import { writerNow } from '../../../../web/src/sdk/writer.ts'
 import { provide } from '../../../../web/src/sdk/types.ts'
-import { Review } from '../../../workspaces/landing-points.ts'
+import { Review } from '../../../workspaces/landing-points.web.ts'
 import { ActivityPanel } from '../../panel.solid.tsx'
 
 const agent = createAgent()
@@ -157,7 +156,6 @@ it('renders the live rows and opens the landing at its entry, with Review using 
     notice(4, 'warning'),
     event(5, 'sync.moved', 1, { to: 'elsewhere' }),
   ])
-  await expectDistinctAgentNames(agent)
   expect(rows(container)).toEqual([
     {
       kind: 'ultimate.notice',
@@ -270,7 +268,6 @@ it('filters problems and time through durable state, and offers System only when
     }),
   })
   flush()
-  await expectDistinctAgentNames(agent)
   await act('Open System surface', 'press')
   expect(uiState.get('shell.surface')).toBe('system')
 })

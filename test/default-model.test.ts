@@ -8,7 +8,7 @@ import {
   definitionFamily,
   onFamily,
 } from '../lib/agents.ts'
-import { mergeFamilies } from '../lib/families.ts'
+import { mergeFamilies } from '../lib/families.shared.ts'
 
 const opus = { provider: 'claude-code', modelId: 'claude-opus-5-5' }
 
@@ -57,7 +57,7 @@ it('starts a branch on the configured default whose login is gone, never on the 
   expect(definitionFamily(onFamily(coordinator, 'lead', families, available), lead)).toBe('lead')
   expect(definitionFamily(coordinator, { model: opus })).toBe('default')
   expect(() => onFamily(coordinator, 'huge', families, available)).toThrow(
-    'Unknown family: huge. Families: default, review, fast, tiny, design, lead',
+    'Unknown family: huge. Families: default, review, fast, tiny, design, chat, lead',
   )
   // With nothing configured, a new conversation still starts on a model with a login.
   const none = { getDefaultProvider: () => undefined, getDefaultModel: () => undefined }

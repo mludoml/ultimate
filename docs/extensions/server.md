@@ -6,7 +6,8 @@ Part of the [extension guide](../../extensions/README.md).
 receiving the `ExtensionHost` below. See `prompt/` for prompt sections and `coding-tools/server.ts` for tools; the
 root `AGENTS.md` explains reloads and durability. Local imported modules reload with the facet; a failed load leaves
 the previous version installed. Besides the extension it may export `docs` ([documents](documents.md)), `actions`,
-`userActions` and `pollActions` ([actions](actions.md)), `secrets` ([secrets](places.md#secrets)),
+`userActions` and `pollActions` ([actions](actions.md)), `traceSealed` (its calls keep no arguments, results or error
+messages in the [call trace](introspection.md)), `secrets` ([secrets](places.md#secrets)),
 `reloadOnSettings` (below) and `order`.
 
 ## Order and prompt sections
@@ -47,11 +48,15 @@ Server factories receive exactly these `ExtensionHost` fields (import its type o
 - `emit(tx, event, data)`, `react(name, events, handler)`, `eventLog`: durable events; see [events](events.md).
 - `trace`: the recorded calls (services, actions, reactor runs, tools); see [tracing](introspection.md#tracing).
 - `access.allow({ origin, verify })`: register an HTTP origin with an identity verifier; returns a disposer and is automatically removed when the facet unloads or reloads. HTTP, API, and websocket upgrades use the same admission rules.
+- `viewers.identify(viewerOf)`: name the person behind each page, `viewerOf(device)` returning a name (a login fits; others are hashed) or undefined for the shared view; each page then reads and writes its own copy of the per-viewer UI state keys (`shell.*` and those named with `perViewerUiState`, see [the SDK](sdk.md#reading-and-acting)). Open pages are told again when it registers or unloads; the newest registration wins. `viewers` names them by Tailscale login.
 - `notice(message, { untilSecretSet? })`: publish a warning notice and retain it in this facet's system diagnostics for later clients, until unload/reload. With `untilSecretSet: 'NAME'` the diagnostic is gone as soon as that secret is stored.
 - `resource(key, create)`, `onOpen(callback)`, `onClose(cleanup)`: shared reload-stable resources, async work each
   time the harness opens (at once if it is open; the server serves once it settles), and async cleanup at unload or shutdown. `onOpen(async (opened) => …)` gets an `AsyncDisposableStack`: `opened.defer(cleanup)` each thing the open starts (commit subscriptions, timers, background work) right after starting it. The stack is disposed, newest first, when that open ends (a core swap's release, a reload or unload of the facet, or shutdown) and at once if the open throws, so a half-done open leaves nothing running. Facet-level callbacks are removed on unload/reload, with cleanup run before the replacement opens. Callbacks registered inside a shared resource's creation belong to that reload-stable resource and survive until server shutdown.
   Keep only process state in a resource (running children, in-flight promises, flags); never capture document or task
   tokens or facet functions in it, since they go stale on reload. Build those on each install around the shared state.
+  `create` runs once per process, so after a reload the lookup returns the object an older version of the facet built:
+  a field the new version added is `undefined` there until the server restarts. Fill new fields after the lookup
+  (`state.seen ??= new Map()`) instead of only in `create`, or code that uses the field fails until then.
 - `onLoadError(callback)`: run `callback(name, error)` each time an extension's server facet fails to load; facet-scoped.
 - `onBeforeLoad(callback)`: run and await `callback()` before each extension reload, web build and restart, so none reads a checkout or packages still being written (`update` waits for git and installs owed packages there). When it throws, a reload or build goes on with a notice and a restart is refused with the message; facet-scoped.
 

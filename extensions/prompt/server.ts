@@ -1,9 +1,9 @@
-import { parseConversationId } from '../../lib/ids.ts'
+import { parseConversationId } from '../../lib/ids.shared.ts'
 import type { Context } from '@earendil-works/chord/context'
 import type { ConversationId, PromptInput, Tx } from '@earendil-works/pi-durable'
 import { createHash } from 'node:crypto'
 import { readdir, readFile } from 'node:fs/promises'
-import { join, relative } from 'node:path'
+import { dirname, join, relative } from 'node:path'
 import { formatSkillsForPrompt, loadProjectContextFiles } from '@earendil-works/pi-coding-agent'
 import {
   AgentDoc,
@@ -17,12 +17,14 @@ import {
 } from '@earendil-works/pi-durable'
 import type { ExtensionHost } from '../../server/extensions.ts'
 import type { ConversationSummary } from '../../shared/protocol.ts'
-import { discoverAgents } from '../../lib/agents.ts'
-import { git } from '../../lib/git.ts'
-import { ignoring, isMissing, meansNone } from '../../lib/errors.ts'
+import { agentDefinitions } from '../../lib/agents.ts'
+import { git, refFiles } from '../../lib/git.ts'
+import { fileMemo } from '../../lib/memo.ts'
+import { ignoring, isMissing, meansNone } from '../../lib/errors.shared.ts'
 import { shortTitle } from '../../lib/title.ts'
 import { Profile, Standing } from '../subagents/api.ts'
 import type { BuildNote, Landing } from './refs.ts'
+import { checkpointEvery } from '../../shared/checkpoint.ts'
 
 export const order = -100
 
@@ -32,7 +34,7 @@ const LastRunBuildAndInstructionHashes = defineDoc<{
   files?: Record<string, string>
 }>({
   kind: 'prompt.build',
-  checkpointWhen: () => false,
+  checkpointWhen: checkpointEvery(100),
   version: 1,
   scope: 'conversation',
   history: 'latest',
@@ -102,21 +104,67 @@ const noLandingsFromUnavailableHistory = () => []
 
 const digest = (text: string) => createHash('sha256').update(text).digest('hex').slice(0, 16)
 
-async function cloneDocs(ultimateRoot: string, files: Record<string, string>) {
+async function cloneInstructionPaths(host: ExtensionHost) {
   const markdownPathsOrNone = async (folder: string) =>
-    (await readdir(join(ultimateRoot, folder)).catch(() => [] as string[]))
+    (await readdir(join(host.ultimateRoot, folder)).catch(() => [] as string[]))
       .filter((name) => name.endsWith('.md'))
-      .map((name) => join(ultimateRoot, folder, name))
-  const paths = [
-    join(ultimateRoot, 'AGENTS.md'),
+      .map((name) => join(host.ultimateRoot, folder, name))
+  return [
+    join(host.ultimateRoot, 'AGENTS.md'),
     ...(await markdownPathsOrNone('docs')),
     ...(await markdownPathsOrNone('agents')),
   ]
-  for (const path of paths) {
+}
+
+const projectContext = (host: ExtensionHost) =>
+  loadProjectContextFiles({ cwd: host.projectRoot, agentDir: join(host.userHome, '.ultimate') })
+
+async function instructionPaths(host: ExtensionHost, own: readonly string[]) {
+  const contextFolders = []
+  for (let folder = host.projectRoot; ; folder = dirname(folder)) {
+    contextFolders.push(folder)
+    if (dirname(folder) === folder) break
+  }
+  return [
+    join(host.ultimateRoot, 'docs'),
+    join(host.ultimateRoot, 'agents'),
+    join(host.userHome, '.ultimate'),
+    ...contextFolders,
+    ...(await cloneInstructionPaths(host)),
+    ...projectContext(host).map((file) => file.path),
+    ...own,
+  ]
+}
+
+async function instructionHashes(host: ExtensionHost, own: readonly string[]) {
+  const hashesByAbsolutePath: Record<string, string> = {}
+  for (const path of await cloneInstructionPaths(host)) {
     const text = await readFile(path, 'utf8').catch(ignoring(isMissing))
-    if (text !== undefined) files[path] = digest(text)
+    if (text !== undefined) hashesByAbsolutePath[path] = digest(text)
+  }
+  for (const file of projectContext(host)) hashesByAbsolutePath[file.path] = digest(file.content)
+  const removedFileText = () => ''
+  for (const path of own)
+    hashesByAbsolutePath[path] = digest(await readFile(path, 'utf8').catch(removedFileText))
+  return hashesByAbsolutePath
+}
+
+function instructionReads(host: ExtensionHost) {
+  let own: readonly string[] = []
+  const files = fileMemo({
+    paths: () => instructionPaths(host, own),
+    read: () => instructionHashes(host, own),
+    key: () => own.join('\0'),
+  })
+  return async () => {
+    const definition = (await agentDefinitions(host)).definitions.find(
+      (candidate) => candidate.name === 'ultimate',
+    )
+    own = definition ? [definition.path, ...(definition.overlays ?? [])] : []
+    return { definition, files: await files() }
   }
 }
+type InstructionReads = Awaited<ReturnType<ReturnType<typeof instructionReads>>>
 
 function shown(host: ExtensionHost, path: string) {
   const inProject = relative(host.projectRoot, path)
@@ -131,33 +179,15 @@ async function instructionChanges(
   tx: Tx,
   conversationId: ConversationId,
   seen: { files?: Record<string, string> },
+  { definition, files: hashesByAbsolutePath }: InstructionReads,
 ) {
   const name = 'ultimate'
-  if ((await tx.doc(Standing, ROOT_CONVERSATION_ID))[name] !== conversationId)
-    return { instructions: [], docs: [] }
-  const { definitions } = await discoverAgents(
-    host.ultimateRoot,
-    host.projectRoot,
-    host.userHome,
-    host.modelRuntime,
-  )
-  const definition = definitions.find((candidate) => candidate.name === name)
   const definitionDiffersFromConversation =
     definition !== undefined &&
     (await tx.doc(AgentDoc, conversationId)).instructions !== definition.instructions
   if (definitionDiffersFromConversation)
     await configure(tx, conversationId, { instructions: definition.instructions })
-  const hashesByAbsolutePath: Record<string, string> = {}
-  await cloneDocs(host.ultimateRoot, hashesByAbsolutePath)
-  for (const file of loadProjectContextFiles({
-    cwd: host.projectRoot,
-    agentDir: join(host.userHome, '.ultimate'),
-  }))
-    hashesByAbsolutePath[file.path] = digest(file.content)
   const own = definition ? [definition.path, ...(definition.overlays ?? [])] : []
-  const removedFileText = () => ''
-  for (const path of own)
-    hashesByAbsolutePath[path] = digest(await readFile(path, 'utf8').catch(removedFileText))
   const previous = seen.files
   seen.files = hashesByAbsolutePath
   const changed = previous
@@ -191,49 +221,85 @@ export function instructionNote(changes: { instructions: string[]; docs: string[
     .join('\n')
 }
 
-async function definitionSkills(
-  host: ExtensionHost,
-  input: PromptInput,
-  context: Context,
-): Promise<string[] | undefined> {
+async function ownDefinition(host: ExtensionHost, input: PromptInput, context: Context) {
   const profile = await input.read.snapshot(Profile, input.conversationId, context)
   if (profile?.adhoc) return undefined
   const name =
     profile?.definition ??
     (await input.read.snapshot(host.metadata, input.conversationId, context))?.label
   if (!name) return undefined
-  const { definitions } = await discoverAgents(
-    host.ultimateRoot,
-    host.projectRoot,
-    host.userHome,
-    host.modelRuntime,
-  )
-  return definitions.find((definition) => definition.name === name)?.skills
+  const { definitions } = await agentDefinitions(host)
+  return definitions.find((definition) => definition.name === name)
 }
 
 export default function prompt(host: ExtensionHost) {
+  const instructions = instructionReads(host)
+  const reportsToAnAgent = new Map<ConversationId, boolean>()
+  const talksToThePerson = async (input: PromptInput, context: Context) => {
+    if (!reportsToAnAgent.has(input.conversationId)) {
+      const own = await host
+        .harness()
+        .commit((tx) => tx.conversation(input.conversationId), context)
+      const profile = await input.read.snapshot(Profile, input.conversationId, context)
+      reportsToAnAgent.set(
+        input.conversationId,
+        own?.owner !== undefined || profile?.definition === 'watcher',
+      )
+    }
+    return !reportsToAnAgent.get(input.conversationId)
+  }
+  const cloneHead = fileMemo({
+    paths: () => refFiles(host.ultimateRoot).catch((): string[] => []),
+    read: () => git(host.ultimateRoot, 'rev-parse', 'HEAD').catch(meansNone),
+  })
+  const landedByRange = new Map<string, Promise<Landing[]>>()
+  const landedBetween = (from: string, to: string) => {
+    const range = `${from}..${to}`
+    if (!landedByRange.has(range)) {
+      if (landedByRange.size >= 8) landedByRange.delete(landedByRange.keys().next().value!)
+      landedByRange.set(
+        range,
+        landings(host.ultimateRoot, from, to, host.conversations()).catch(
+          noLandingsFromUnavailableHistory,
+        ),
+      )
+    }
+    return landedByRange.get(range)!
+  }
   return defineExtension({
     name: 'prompt',
     hooks: [
-      // Pi upstream: @earendil-works/pi-durable@1.6.0 — patched transactional beforeInput hook.
+      // Pi upstream: @earendil-works/pi-durable@1.7.0 — patched transactional beforeInput hook.
       hook(GenerationTask, {
+        prepareInput: async ({ conversationId }, ctx) => {
+          const harness = host.harness()
+          if (
+            (await harness.snapshot(Standing, ROOT_CONVERSATION_ID, ctx))?.ultimate ===
+            conversationId
+          )
+            await instructions()
+          const head = await cloneHead()
+          const from = (
+            await harness.snapshot(LastRunBuildAndInstructionHashes, conversationId, ctx)
+          )?.head
+          if (head && from && head !== from) await landedBetween(from, head)
+        },
         beforeInput: async function cachePreservingInputNote(_input, { tx, conversationId }) {
           const build = host.build()
           const seen = await tx.doc(LastRunBuildAndInstructionHashes, conversationId)
-          const changes = await instructionChanges(host, tx, conversationId, seen)
+          const ultimate =
+            (await tx.doc(Standing, ROOT_CONVERSATION_ID)).ultimate === conversationId
+          const changes = ultimate
+            ? await instructionChanges(host, tx, conversationId, seen, await instructions())
+            : { instructions: [], docs: [] }
           const previous = seen.id
           seen.id = build.id
           const built = previous !== undefined && previous !== build.id
           let landed: Landing[] = []
           if (seen.head === undefined || built) {
-            const head = await git(host.ultimateRoot, 'rev-parse', 'HEAD').catch(meansNone)
+            const head = await cloneHead()
             if (built && head && seen.head && head !== seen.head)
-              landed = await landings(
-                host.ultimateRoot,
-                seen.head,
-                head,
-                host.conversations(),
-              ).catch(noLandingsFromUnavailableHistory)
+              landed = await landedBetween(seen.head, head)
             if (head) seen.head = head
           }
           const text = [built && buildNote(build, previous, landed), instructionNote(changes)]
@@ -259,21 +325,24 @@ export default function prompt(host: ExtensionHost) {
       }),
     ],
     sections: [
-      section(
-        'identity',
-        (input) =>
-          `You are Ultimate, a coding agent running in a web UI on the user's machine. The person in this conversation steers; you build, verify, and report. You are meant to be specialized for the project: build the tools, panels, agents, and skills that help with it into ${input.env?.cwd ?? input.agent.cwd ?? host.projectRoot}/.ultimate/ so everyone working on the project gets them, and personal ones into ~/.ultimate/.`,
+      section('identity', async (input, context) =>
+        (await talksToThePerson(input, context))
+          ? `You are Ultimate, a coding agent running in a web UI on the user's machine. The person in this conversation steers; you build, verify, and report. You are meant to be specialized for the project: build the tools, panels, agents, and skills that help with it into ${input.env?.cwd ?? input.agent.cwd ?? host.projectRoot}/.ultimate/ so everyone working on the project gets them, and personal ones into ~/.ultimate/.`
+          : "You are Ultimate, a coding agent running on the user's machine. You carry out the task another agent gave you and report back to it.",
       ),
-      section(
-        'principles',
-        () => `- Read what kind of request it is. A question, or "how could we…", asks you to explore: investigate, then come back with one proposal that includes what the person may not have thought of (a risk, a simpler path, a case it also touches), and wait for their go before changing anything. A clear instruction ("do this", "fix that"), a delegated task or a scheduled run is the go, unless it asks for an assessment first: do it, verify, and report, asking only about decisions that change behaviour or scope. When you need a decision from the person, ask it the way your instructions say.
+      section('principles', async (input, context) =>
+        (await talksToThePerson(input, context))
+          ? `- Read what kind of request it is. A question, or "how could we…", asks you to explore: investigate, then come back with one proposal that includes what the person may not have thought of (a risk, a simpler path, a case it also touches), and wait for their go before changing anything. A clear instruction ("do this", "fix that"), a delegated task or a scheduled run is the go, unless it asks for an assessment first: do it, verify, and report, asking only about decisions that change behaviour or scope. When you need a decision from the person, ask it the way your instructions say.
 - Understand before you change: read the relevant code, run it, look at it. Ground every claim in files, command output, tests, or screenshots.
 - Keep it simple: question the need, reuse what exists, prefer platform features and installed dependencies, and write the least code that solves the actual problem. No speculative abstractions, compatibility shims, or fallbacks for situations that do not exist.
 - Fail fast, iterate quickly, verify by trying: make a small change, run it, check the result in tests, the running app, or a screenshot, then take the next step.
 - Never claim success you have not verified. When a check fails, say so and show the output. When you skipped something, say that.
 - Taste matters. Code reads like the code around it; UI is clean, consistent, and quiet. Leave things better than you found them, within the scope you were asked for.
 - Think about how it is experienced, not just whether it works. Before building or delegating anything a person sees, look at how the app presents similar things today (take screenshots, open older ones, read neighbouring renderers) and design the new thing to match: an outcome the user waits for gets a clear, distinct card, never raw text in a plain message. Connect what you learn: a pattern the user corrected once applies to every similar case, without being asked again.
-- Be concise and direct. Surface the risks and tradeoffs that matter, and recommend one option instead of listing them all.`,
+- Be concise and direct. Surface the risks and tradeoffs that matter, and recommend one option instead of listing them all.`
+          : `- Understand before you change: read the relevant code and run it; ground every claim in files, command output or tests.
+- Keep it simple: reuse what exists and write the least code the task needs; no speculative abstractions, shims or fallbacks.
+- Never claim what you have not verified: when a check fails or you skipped something, say so.`,
       ),
       section('self_awareness', (input) => {
         const tools = input.agent.tools ?? []
@@ -295,42 +364,41 @@ export default function prompt(host: ExtensionHost) {
             ') and test new behaviour before relying on it. An "Instructions changed" or "Docs changed" line means those files changed: your system prompt already carries changed instructions; re-read changed docs before relying on them.',
         ].join('\n')
       }),
-      // Pi upstream: @earendil-works/pi-coding-agent@1.6.0 src/core/system-prompt.ts and src/core/tools/*.ts — copied tool guidance adapted from unexported prompt contributions. Drop when Pi exports buildSystemPromptSections and the per-tool system prompt contributions.
+      // Pi upstream: @earendil-works/pi-coding-agent@1.7.0 src/core/system-prompt.ts and src/core/tools/*.ts — copied tool guidance adapted from unexported prompt contributions. Drop when Pi exports buildSystemPromptSections and the per-tool system prompt contributions.
       section('tools', (input) => {
         const guidance: Record<string, string> = {
           read: '- read: inspect files, with offset/limit for large files.',
-          bash: "- bash: run commands, tests, builds, git, and searches (rg, find, ls). Each call starts in your work checkout, so commands can use paths relative to it. Long output is truncated; the full output is saved to a file you can read. To wait or poll (CI, deploys, a server or file appearing), use interruptible: true so a steering message ends it early; keep each sleep at 30 s or less per check, and never wait in the same call as a command that changes things. Start servers and other long-running processes with background: true and stop them with the kill command it returns; never stop a process you did not start, and never find one by name or port (pkill, fuser -k, lsof, ss): that kills other branches' servers or Ultimate itself.",
-          edit: '- edit: change existing files with precise replacements. Each edits[].oldText must match the file exactly and be unique; keep it small. Put several changes to one file into one call; edits are matched against the original file, so never overlap them. After "Could not find", read the region again before retrying; after "Found N occurrences", widen oldText with surrounding lines.',
+          bash: '- bash: run commands, tests, builds, git, and searches (rg, find, ls). Each call starts in your work checkout, so commands can use paths relative to it. Long output is truncated; the full output is saved to a file you can read.',
+          edit: '- edit: change existing files with precise replacements. Each edits[].oldText must match the file exactly and be unique; keep it small. Put several changes to one file into one call; edits are matched against the original file, so never overlap them.',
           write: '- write: create new files or rewrite one completely.',
         }
         const names = new Set((input.agent.tools ?? []).map((tool) => tool.name))
         return [
           ...[...names].flatMap((name) => (guidance[name] ? [guidance[name]] : [])),
-          ...(names.has('bash') && names.has('read') && names.has('edit') && names.has('write')
-            ? [
-                '- IMPORTANT: never use bash to read or change files when a dedicated tool does it. Read with read, not cat, head, tail or sed -n. Change files with edit, not sed -i, perl, awk or a python or node script. Create files with write, not a heredoc, echo or printf redirect. The person reviews your work through these tools: edit and write show each change as a diff, a script in bash hides it, and edit refuses text that does not match exactly once where a script silently changes nothing. A rename across a few files is one edit call per file. Only output a program generates (formatters, codegen, package managers) or a mechanical change across many files goes through bash.',
-              ]
-            : []),
           '- You talk to the person through a web UI that renders Markdown: short paragraphs, lists, fenced code with a language, and file paths in backticks.',
         ].join('\n')
       }),
-      section('project_context', (input) =>
-        loadProjectContextFiles({
+      section('project_context', async (input, context) => {
+        const files = loadProjectContextFiles({
           cwd: input.env?.cwd ?? input.agent.cwd ?? host.projectRoot,
           agentDir: join(host.userHome, '.ultimate'),
         })
+        if (!files.length) return undefined
+        if ((await ownDefinition(host, input, context))?.family === 'tiny')
+          return `Project instructions, to read when your task needs them: ${files.map((file) => file.path).join(', ')}`
+        return files
           .map(
             (file) =>
               `<project_instructions path="${file.path}">\n${file.content}\n</project_instructions>`,
           )
-          .join('\n\n'),
-      ),
+          .join('\n\n')
+      }),
       section('skills', async (input, context) => {
         const names = new Set((input.agent.tools ?? []).map((tool) => tool.name))
         const reader = (['read', 'bash'] as const).find((name) => names.has(name))
         if (!reader) return undefined
         const skills = host.skills(input.env?.cwd ?? input.agent.cwd ?? host.projectRoot)
-        const allowed = await definitionSkills(host, input, context)
+        const allowed = (await ownDefinition(host, input, context))?.skills
         const listed = formatSkillsForPrompt(
           allowed ? skills.filter((skill) => allowed.includes(skill.name)) : skills,
           reader,
@@ -341,10 +409,11 @@ export default function prompt(host: ExtensionHost) {
       }),
       section(
         'building_blocks',
-        () => {
+        (input) => {
           const off = host.extensions().filter((extension) => !extension.enabled)
           const emptySectionPreservingPromptOrder = ''
-          if (!off.length) return emptySectionPreservingPromptOrder
+          if (!off.length || !input.agent.tools.some((tool) => tool.name === 'edit'))
+            return emptySectionPreservingPromptOrder
           return [
             '<building_blocks>',
             `Available but off building blocks live in ${host.ultimateRoot}/extensions/:`,
@@ -367,7 +436,6 @@ export default function prompt(host: ExtensionHost) {
         const os = process.platform === 'darwin' ? 'macOS' : process.platform
         return `OS: ${os} ${process.arch}\nWork checkout (effective cwd): ${cwd}\nHost project: ${host.projectRoot}\nRunning Ultimate host: ${host.ultimateRoot}\nUI: ${host.system().process.url} (shared host)\nDirect project edits to the effective cwd. Host-scoped config and extensions remain loaded from the host project and Ultimate clone; edits in a separate checkout do not hot-reload the running host.`
       }),
-      section('cwd', (input) => input.env?.cwd ?? input.agent.cwd ?? host.projectRoot),
     ],
   })
 }

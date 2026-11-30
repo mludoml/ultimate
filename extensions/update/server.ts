@@ -8,9 +8,9 @@ import { defineExtension, ROOT_CONVERSATION_ID } from '@earendil-works/pi-durabl
 import type { ExtensionHost } from '../../server/extensions.ts'
 import type { EventToken } from '../../shared/events.ts'
 import { implementAction } from '../../lib/actions.ts'
-import { rebuiltOnOpen, ignoring, isMissing, meansNone, settled } from '../../lib/errors.ts'
-import { deadline, every, pace } from '../../lib/timers.ts'
-import { compareUrl } from '../../lib/compare.ts'
+import { rebuiltOnOpen, ignoring, isMissing, meansNone, settled } from '../../lib/errors.shared.ts'
+import { deadline, every, pace } from '../../lib/timers.shared.ts'
+import { compareUrl } from '../../lib/compare.shared.ts'
 import { exec } from '../../lib/exec.ts'
 import { fastForward, Refusal } from '../../lib/fast-forward.ts'
 import type { Git } from '../../lib/fast-forward.ts'
@@ -32,6 +32,7 @@ import {
 import { Applied, CheckAction, MergeAction, Refused, StateAction, UpdateAction } from './refs.ts'
 import type { UpdateResult, UpdateState } from './refs.ts'
 import { UpdateApi } from './api.ts'
+import { AutomationsApi } from '../automations/api.ts'
 
 export const TICK = 5 * 60_000
 
@@ -62,19 +63,16 @@ const installedSince = (root: string, processStartedAtMs: number) =>
     () => false,
   )
 
-export async function coreChangedSince(git: Git, processBootHead: string | undefined) {
-  if (!processBootHead) return false
-  const changedCorePathsOrNoEvidence = await git(
-    'diff',
-    '--name-only',
-    processBootHead,
-    'HEAD',
-    '--',
-    'server',
-    'shared',
-  ).catch(() => '')
-  return changedCorePathsOrNoEvidence !== ''
+async function restartAfterCoreLanding(
+  host: Pick<ExtensionHost, 'restart' | 'notice'>,
+  stale: () => Promise<boolean>,
+) {
+  if (!(await stale())) return
+  const error = await host.restart(async () => {})
+  if (!swapAlreadyRunning(error)) host.notice(`Restart after landing failed: ${error}`)
 }
+
+const swapAlreadyRunning = (error: string) => error.startsWith('A core swap is already in progress')
 
 export const AUTO_RESTART_PAUSE = 10 * 60_000
 
@@ -95,7 +93,8 @@ export function restartOnStaleLoad(options: {
       if (!(await stale())) return
       await last.write(now())
       notice(`Restarting: ${name} failed to load after a core change`)
-      notice(`Automatic restart failed: ${await restart()}`)
+      const error = await restart()
+      if (!swapAlreadyRunning(error)) notice(`Automatic restart failed: ${error}`)
     })()
       .catch((error: unknown) => notice(`Automatic restart: ${String(error)}`))
       .finally(() => {
@@ -185,15 +184,27 @@ export default function update(host: ExtensionHost) {
   host.need(SubagentsApi)
   host.want(PauseApi)
   host.implement(UpdateApi, { state: () => locallyRefreshedState(host) })
+  const automations = host.need(AutomationsApi)
+  host.onOpen(async (opened) => {
+    opened.defer(
+      automations.trigger({ event: Applied, description: 'An update was applied', fields: {} }),
+    )
+    opened.defer(
+      automations.trigger({ event: Refused, description: 'An update was refused', fields: {} }),
+    )
+  })
+  host.react('automations', [Applied, Refused], (tx, event) => automations.matched(tx, event), {
+    from: { cursorOf: 'automations/events' },
+  })
   const shared = reloadSharedState(host)
-  processBootHead(host)
   if (sharesHostCloneAsPreview()) return defineExtension({ name: 'update' })
   const lastFile = join(host.home, 'update-auto-restart.json')
   const pending = host.resource<{ current?: Promise<void> }>('update.auto-restart', () => ({}))
+  const stale = async () =>
+    host.coreChanged() ||
+    (await installedSince(host.ultimateRoot, Date.parse(host.system().process.startedAt)))
   const onLoadError = restartOnStaleLoad({
-    stale: async () =>
-      (await installedSince(host.ultimateRoot, Date.parse(host.system().process.startedAt))) ||
-      (await coreChangedSince(gitIn(host.ultimateRoot), await processBootHead(host).head)),
+    stale,
     restart: () => host.restart(async () => {}),
     notice: (message) => host.notice(message),
     last: {
@@ -221,12 +232,11 @@ export default function update(host: ExtensionHost) {
     'install-landed',
     [SubmissionLanded],
     async () => {
-      const backgroundInstall = loadable(host)
       rebuiltOnOpen(
-        'onBeforeLoad installs an owed lockfile again',
-        backgroundInstall.catch((error: unknown) =>
-          host.notice(`Install after landing: ${String(error)}`),
-        ),
+        'onBeforeLoad installs an owed lockfile again, and a new core boots on the landed code',
+        loadable(host)
+          .then(() => restartAfterCoreLanding(host, stale))
+          .catch((error: unknown) => host.notice(`After landing: ${String(error)}`)),
       )
     },
     { from: 'now' },
@@ -250,6 +260,8 @@ type Shared = {
   failed: { lockfile: string | undefined; error: string } | undefined
   recover: ((name: string) => void) | undefined
   latest: UpdateState | undefined
+  latestSeq: number
+  refreshSeq: number
   updated: (UpdateResult & { ok: true }) | undefined
 }
 
@@ -262,12 +274,9 @@ const reloadSharedState = (host: ExtensionHost) =>
     failed: undefined,
     recover: undefined,
     latest: undefined,
+    latestSeq: 0,
+    refreshSeq: 0,
     updated: undefined,
-  }))
-
-const processBootHead = (host: ExtensionHost) =>
-  host.resource('update.boot-head', () => ({
-    head: gitIn(host.ultimateRoot)('rev-parse', 'HEAD').catch(meansNone),
   }))
 
 const cloneWideUpdateLock = (root: string) => gitPath(gitIn(root), root, 'ultimate-update.lock')
@@ -305,9 +314,10 @@ async function refresh(host: ExtensionHost, fetchAndSummarizeUnderLock: boolean,
     ? await withLock(await cloneWideUpdateLock(root), async () => {
         const error = await fetchIfDue(git, root, Date.now(), force)
         await summarize(true)
-        return { error }
+        return { error, seq: ++shared.refreshSeq }
       })
     : undefined
+  const seq = checked ? checked.seq : ++shared.refreshSeq
   const error = checked ? checked.error : shared.latest?.error
   const clone = await cloneState(git, root)
   const repo = clone.remoteHead ? await githubRepo(root) : undefined
@@ -315,7 +325,7 @@ async function refresh(host: ExtensionHost, fetchAndSummarizeUnderLock: boolean,
   const { head, remoteHead, diverged, ...rest } = clone
   const summary = await summarize(false)
   const landingNow = rest.behind ? await landingRefusalOrClosedStorage(host) : undefined
-  shared.latest = {
+  const next: UpdateState = {
     root,
     head,
     ...rest,
@@ -327,12 +337,13 @@ async function refresh(host: ExtensionHost, fetchAndSummarizeUnderLock: boolean,
     ...(error ? { error } : {}),
     ...(repo && remoteHead ? { compare: compareUrl(repo, head, remoteHead) } : {}),
     install: !!shared.failed || (await installOwed(root)),
-    restart:
-      (await installedSince(root, startedAt)) ||
-      (await coreChangedSince(git, await processBootHead(host).head)),
+    restart: host.coreChanged() || (await installedSince(root, startedAt)),
     ...(shared.updated ? { updated: shared.updated } : {}),
   }
-  if (!shared.latest.refused) delete shared.latest.refused
+  if (!next.refused) delete next.refused
+  if (seq < shared.latestSeq) return
+  shared.latestSeq = seq
+  shared.latest = next
 }
 
 async function locallyRefreshedState(host: ExtensionHost) {

@@ -6,7 +6,7 @@ import { DatabaseSync } from 'node:sqlite'
 import { Readable } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
 import { createZstdCompress, createZstdDecompress } from 'node:zlib'
-import { pace } from '../../lib/timers.ts'
+import { pace } from '../../lib/timers.shared.ts'
 import { vacuum } from '../../lib/database-files.ts'
 import { git as gitIn } from '../../lib/git.ts'
 
@@ -65,7 +65,7 @@ export async function uploadSnapshot(o: {
   const temp = await mkdtemp(join(dirname(o.database), '.snapshot-'))
   try {
     const copy = join(temp, 'database.sqlite')
-    vacuum(o.database, copy)
+    await vacuum(o.database, copy)
     let bundle: string | undefined
     if (await gitWithoutTimeout(o.repo, 'for-each-ref', '--count=1', ULTIMATE_REF_NAMESPACE)) {
       bundle = join(temp, 'branches.bundle')

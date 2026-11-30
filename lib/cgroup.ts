@@ -6,7 +6,7 @@ import { basename, dirname, join } from 'node:path'
 import type { spawn as nodeSpawn, SpawnOptions } from 'node:child_process'
 import { exec } from './exec.ts'
 import { readSettings, userSettingsPath } from './settings.ts'
-import { errnoCode, ignoring, isMissing } from './errors.ts'
+import { errnoCode, ignoring, isMissing } from './errors.shared.ts'
 
 const isBusy = (error: unknown) => errnoCode(error) === 'EBUSY'
 const exists = (error: unknown) => errnoCode(error) === 'EEXIST'
@@ -44,9 +44,11 @@ export async function workMemoryMax(projectRoot: string, userHome: string) {
   return String(Math.floor(totalmem() * 0.7))
 }
 
-const ownerAlive = (leaf: string) => {
+export const ownerAlive = (leaf: string) => {
+  const pid = /^[1-9]\d*-/.test(leaf) ? Number.parseInt(leaf) : undefined
+  if (pid === undefined) return false
   try {
-    process.kill(Number(leaf.split('-')[0]), 0)
+    process.kill(pid, 0)
     return true
   } catch (error) {
     return errnoCode(error) !== 'ESRCH'

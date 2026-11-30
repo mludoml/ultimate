@@ -55,8 +55,10 @@ export interface ConversationSummary {
   id: ConversationId
   parentConversationId?: ConversationId
   branchOf?: { conversationId: ConversationId; at: EntryId }
+  forkOf?: { conversationId: ConversationId; at: EntryId }
   ownerTaskId?: TaskId
   label?: string
+  external?: string
   title?: string
   cwd?: string
   busy: boolean
@@ -84,6 +86,8 @@ export interface ExtensionInfo {
   name: string
   enabled: boolean
   core?: AlwaysEnabledCore
+  requires?: string[]
+  offForMissing?: string[]
   source: 'builtin' | 'user' | 'project'
   replaces?: 'builtin'
   layer: 'default' | 'user' | 'project' | 'folder'
@@ -204,10 +208,16 @@ export interface UiUpdateRequest {
   tab?: string
 }
 export const UI_REVISION = 'ui.rev'
+export const viewerUiKey = (viewer: string, key: string) => `viewer:${viewer}:${key}`
+export const parseViewerUiKey = (stored: string) => {
+  const match = /^viewer:([^:]+):(.+)$/.exec(stored)
+  return match ? { viewer: match[1], key: match[2] } : undefined
+}
+export const sharedUiKey = (stored: string) => parseViewerUiKey(stored)?.key ?? stored
 export const SOURCE_HEADER = 'x-ultimate-source'
 type CommittedUiRevision = number
 export type UiUpdateResponse = { ok: true; rev: CommittedUiRevision }
-type StreamHandshakeBeforeSubscriptions = { id: string }
+type StreamHandshakeBeforeSubscriptions = { id: string; login?: string }
 type HttpStatusOfRefusedOpen = number
 export interface ReadSpec {
   extension: string
@@ -231,6 +241,7 @@ export interface SubscriptionsAnswer {
 }
 export interface ServerEvents {
   stream: StreamHandshakeBeforeSubscriptions
+  viewer: { viewer?: string }
   system: SystemInfo
   conversations: ConversationSummary[]
   view: StreamedView

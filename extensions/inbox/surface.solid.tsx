@@ -1,10 +1,10 @@
 import { Inbox as InboxIcon } from '@lucide/solid'
-import { createMemo, For, Show } from 'solid-js'
+import { createEffect, createMemo, For, Show } from 'solid-js'
 import { Header, Sidebar, useProvided, useNow, useSurface, useViewport } from '@/sdk/solid'
-import { Badge, LinkOverlay, SidebarRow, Zero } from './chrome.solid.tsx'
-import { SURFACE, answeredToday, toRow } from './items.ts'
+import { Badge, LinkOverlay, SidebarRow, Zero, showOnAppIcon } from './chrome.solid.tsx'
+import { SURFACE, answeredToday, toRow } from './items.web.ts'
 import { List } from './list.solid.tsx'
-import { QuestionPane } from './points.ts'
+import { QuestionPane } from './points.web.ts'
 import { Reading } from './reading.solid.tsx'
 import { useSelection } from './selection.solid.tsx'
 import { Waiting } from './ui.solid.tsx'
@@ -12,18 +12,18 @@ import { Waiting } from './ui.solid.tsx'
 export function Inbox() {
   const { entries, messages, failures } = Waiting()
   const viewport = useViewport()
-  const phone = () => viewport() === 'phone'
+  const phone = () => viewport() !== 'desktop'
   const now = useNow(60_000)
   const { item, selected, setSelected } = useSelection(entries)
   const rows = createMemo(() => entries().map(toRow))
   const paneFailures = (<span class="contents" />) as HTMLElement
+  const close = () => setSelected((current) => current && { ...current, open: false })
   const takeover = useProvided(
     QuestionPane,
-    () => ({ message: item()?.message, phone: phone() }),
+    () => ({ message: item()?.message, phone: phone(), close }),
     paneFailures,
   )
   const reading = () => takeover() != null || (!!item() && !!selected()?.open)
-  const close = () => setSelected((current) => current && { ...current, open: false })
   const openItem = createMemo(() => {
     const entry = item()
     return entry ? [entry] : []
@@ -31,13 +31,14 @@ export function Inbox() {
   const pane = () => (
     <Show
       when={takeover()}
+      keyed
       fallback={
         <For each={openItem()} keyed={(entry) => entry.key}>
           {(entry) => <Reading entry={entry()} now={now()} onBack={close} phone={phone()} />}
         </For>
       }
     >
-      {(render) => render()()}
+      {(render) => render()}
     </Show>
   )
   return (
@@ -104,6 +105,15 @@ export function WaitingBadge() {
       {failures}
     </>
   )
+}
+
+export function AppBadge() {
+  const { entries, loaded } = Waiting()
+  const count = createMemo(() => (loaded() ? entries().length : undefined))
+  createEffect(count, (shown) => {
+    if (shown !== undefined) showOnAppIcon(shown)
+  })
+  return null
 }
 
 export function WaitingLink() {

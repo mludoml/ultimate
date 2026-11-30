@@ -1,7 +1,7 @@
 import type { ConversationId, EntryId, EntryRecord } from '@earendil-works/pi-durable'
 import { expect, it } from 'vitest'
 import { actions } from '../server.ts'
-import { imagesOf } from '../../../lib/entries.ts'
+import { imagesOf } from '../../../lib/entries.shared.ts'
 import type { ActionContext } from '../../../server/actions.ts'
 import type { Message } from '../../messages/api.ts'
 
@@ -52,10 +52,10 @@ function shot(
 }
 
 const ask = (id: number, callId: string, args: Record<string, unknown> = {}, sent = true) => [
-  result(BRANCH, id + 1, callId, 'message', [
-    { type: 'text', text: sent ? 'Message 9 sent.' : 'images: entry 3 has no images' },
+  result(BRANCH, id + 1, callId, 'ask', [
+    { type: 'text', text: sent ? 'Asked as message 9.' : 'images: entry 3 has no images' },
   ]),
-  call(BRANCH, id, callId, 'message', { to: 'user', text: 'Preview?', ...args }),
+  call(BRANCH, id, callId, 'ask', { text: 'Preview?', ...args }),
 ]
 
 const script = (id: number, callId: string, failed = false) => [
@@ -157,7 +157,7 @@ const round = [
 ]
 
 it("plays a question's round across the branch and its subagents, from its own history", async () => {
-  const { own, ctx } = fixture(round, [question(2, 'ask2')])
+  const { own, ctx } = fixture(round, [question(2, 'ask2')], ['ask1'])
   const reel = await actions.frames({ conversation: BRANCH, message: 2 }, ctx)
   expect(reel).toEqual({
     earlier: 0,
@@ -185,6 +185,21 @@ it("plays a question's round across the branch and its subagents, from its own h
     const stored = own.get(frame.conversation)!.find((item) => item.id === frame.entry)
     expect(imagesOf(stored)[frame.image]).toBeDefined()
   }
+})
+
+// A one-way report between two questions cut the next question's reel short.
+it('a one-way report to the user is no round boundary', async () => {
+  const branch = [
+    ...ask(60, 'ask2'),
+    ...shot(BRANCH, 50, 'c4', { url: '/' }, 'C'),
+    ...ask(40, 'fyi'),
+    ...shot(BRANCH, 30, 'c2', { url: '/' }, 'A'),
+    ...ask(20, 'ask1'),
+  ]
+  const fyi = { ...question(1, 'fyi'), reply: false }
+  const { ctx } = fixture(branch, [fyi, question(2, 'ask2')], ['ask1'])
+  const reel = await actions.frames({ conversation: BRANCH, message: 2 }, ctx)
+  expect(reel.frames.map((frame) => frame.entry)).toEqual([31, 41, 51])
 })
 
 it('a failed send is no round boundary', async () => {
@@ -251,7 +266,7 @@ it('two questions sent in one turn: the first gets the round, the second none', 
 
 it('a question still running has its round, and a frame between two questions shows once', async () => {
   const branch = [
-    call(BRANCH, 60, 'ask2', 'message', { to: 'user', text: 'Preview?' }),
+    call(BRANCH, 60, 'ask2', 'ask', { text: 'Preview?' }),
     ...shot(BRANCH, 50, 'c4', { url: '/' }, 'C'),
     ...ask(40, 'ask1'),
     ...shot(BRANCH, 30, 'c2', { url: '/' }, 'A'),

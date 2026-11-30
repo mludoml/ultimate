@@ -16,7 +16,7 @@ import {
 import { Button } from '@/components/ui/button.solid.tsx'
 import { useToolDuration, cn, shortenPath, useSystem, type SolidToolProps } from '@/sdk/solid'
 import { usePreviewTarget } from './link.solid.tsx'
-import { label } from './links.ts'
+import { label } from './links.web.ts'
 
 interface Instance {
   id: string
@@ -164,7 +164,7 @@ export function InstanceCall(props: SolidToolProps) {
       : `${action()}${id() ? ` ${id()?.slice(0, 8)}` : ''}`
   }
   return (
-    <Tool defaultOpen={action() !== 'logs' || failed()}>
+    <Tool>
       <ToolHeader
         aria-label={`Instance #${props.call.id}: ${title()}`}
         meta={duration()}

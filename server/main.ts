@@ -16,13 +16,14 @@ import { BACKGROUND_CONTEXT as context } from '@earendil-works/chord/context'
 import type { ChildMessage, SupervisorMessage } from './supervisor-protocol.ts'
 
 import { alive } from '../lib/lock.ts'
-import { inProcess } from '../lib/errors.ts'
-import { every } from '../lib/timers.ts'
+import { inProcess } from '../lib/errors.shared.ts'
+import { every } from '../lib/timers.shared.ts'
 import { realpath } from 'node:fs/promises'
 import { extensionModules } from './vite-extensions.ts'
 import { createWeb } from './web.ts'
 import { admit, createAccess } from './request-security.ts'
-import { reportCore } from './supervisor-protocol.ts'
+import { createViewers } from './viewers.ts'
+import { reportCore, settleReacquiredSwap } from './supervisor-protocol.ts'
 import { viteLogger } from './vite-logger.ts'
 import type { Notice } from '../shared/protocol.ts'
 
@@ -51,12 +52,20 @@ export async function prepareServer(options: Partial<ServerOptions> = {}) {
       text: entry.message,
     })
   }
-  const host = await prepareHarness({
-    ...options,
-    ultimateRoot,
-    projectRoot,
-    report: notice,
-  })
+  let web: Awaited<ReturnType<typeof createWeb>> | undefined
+  let webHeldForSwap = false
+  const host = await prepareHarness(
+    { ...options, ultimateRoot, projectRoot, report: notice },
+    () => {
+      webHeldForSwap = true
+      return {
+        drained: web?.settled(),
+        unhold: () => {
+          webHeldForSwap = false
+        },
+      }
+    },
+  )
   let system: Awaited<ReturnType<typeof createSystem>> | undefined
   let reportedRemoteOrigins: string[] = []
   const access = createAccess(() => {
@@ -72,7 +81,6 @@ export async function prepareServer(options: Partial<ServerOptions> = {}) {
       .catch((error: unknown) => console.error('Publishing access changes failed:', error))
   })
   let api: Awaited<ReturnType<typeof createApi>> | undefined
-  let web: Awaited<ReturnType<typeof createWeb>> | undefined
   const http = createHttpServer((request, response) => {
     inProcess(
       'a request handler: the HTTP response dies with the process',
@@ -162,12 +170,18 @@ export async function prepareServer(options: Partial<ServerOptions> = {}) {
     )
     return next
   }
+  const viewers = createViewers(
+    () => api?.viewersChanged(),
+    (error) =>
+      notice({ level: 'error', message: `Naming this page's viewer failed: ${String(error)}` }),
+  )
   const extensions = await loadExtensions(
     vite,
     host,
     () => system?.changed(),
     {
       access,
+      viewers,
       harness: () => {
         if (!opened) throw new Error('Harness is not open')
         return opened.harness
@@ -189,6 +203,7 @@ export async function prepareServer(options: Partial<ServerOptions> = {}) {
     home: host.home,
     watch,
     before: () => extensions.prepareLoadBestEffort(),
+    held: () => webHeldForSwap || extensions.heldForNewCore(),
     pages: () => api?.pages() ?? 0,
     changed: () => void system?.changed(),
     notice: (message) => notice({ level: 'error', message }),
@@ -226,7 +241,7 @@ export async function prepareServer(options: Partial<ServerOptions> = {}) {
     )
     await extensions.opened()
     await system.changed()
-    api = await createApi(host, harness, events, system, extensions, access, () =>
+    api = await createApi(host, harness, events, system, extensions, access, viewers, () =>
       web.pageConnected(),
     )
     harness.harness.resume()
@@ -243,6 +258,7 @@ export async function prepareServer(options: Partial<ServerOptions> = {}) {
     web,
     release: () =>
       serial(async () => {
+        webHeldForSwap = true
         if (opened) await extensions.released()
         await api?.close()
         api = undefined
@@ -254,25 +270,30 @@ export async function prepareServer(options: Partial<ServerOptions> = {}) {
     go: (activationError?: string) =>
       serial(async () => {
         processInfo.activationError = activationError
-        const served = await openExtensionsThenServeApi(await host.open(false))
+        const swappedIn = !!process.env.ULTIMATE_PREVIOUS_BUILD && activationError === undefined
+        const served = await openExtensionsThenServeApi(await host.open(false, swappedIn))
+        webHeldForSwap = false
         reportCore({ type: 'web', state: 'ready' })
         return served
       }),
-    async close() {
-      const stopped = new Promise<void>((resolve, reject) =>
-        http.close((error) => (error ? reject(error) : resolve())),
-      )
-      if (opened) await extensions.released()
-      await api?.close()
-      await opened?.close()
-      opened = undefined
-      await extensions.close()
-      await web?.close()
-      await system?.close()
-      await vite.close()
-      reportCore({ type: 'web', state: 'stopped' })
-      http.closeAllConnections()
-      await stopped
+    close() {
+      extensions.stopWatching()
+      return serial(async () => {
+        const stopped = new Promise<void>((resolve, reject) =>
+          http.close((error) => (error ? reject(error) : resolve())),
+        )
+        if (opened) await extensions.released()
+        await api?.close()
+        await opened?.close()
+        opened = undefined
+        await extensions.close()
+        await web?.close()
+        await system?.close()
+        await vite.close()
+        reportCore({ type: 'web', state: 'stopped' })
+        http.closeAllConnections()
+        await stopped
+      })
     },
   }
 }
@@ -295,6 +316,18 @@ if (process.argv[1] && resolvePath(process.argv[1]) === fileURLToPath(import.met
     )
   }
   let server: Awaited<ReturnType<typeof prepareServer>> | undefined
+  const exitWhenStorageFails = ({ harness }: OpenHost) => {
+    inProcess(
+      'a failed Harness ends this process; the supervisor starts a new core',
+      harness.closed.then((end) => {
+        if (end.kind !== 'failed') return
+        const text = `Storage failed, so the Harness closed; exiting for a fresh core: ${String(end.error)}`
+        console.error(text)
+        reportCore({ type: 'log', level: 'error', source: 'core', text })
+        process.exit(1)
+      }),
+    )
+  }
   let sharedTeardown: Promise<void> | undefined
   const close = () => (sharedTeardown ??= Promise.resolve(server?.close()))
   const shutdown = () => {
@@ -326,12 +359,15 @@ if (process.argv[1] && resolvePath(process.argv[1]) === fileURLToPath(import.met
           'the supervisor message controls this process lifecycle',
           (async () => {
             if (message.type === 'go' || message.type === 'reacquire') {
-              await server!.go(message.type === 'reacquire' ? message.error : undefined)
+              exitWhenStorageFails(
+                await server!.go(message.type === 'reacquire' ? message.error : undefined),
+              )
               send({ type: 'ready' })
+              if (message.type === 'reacquire') settleReacquiredSwap(message.error)
             }
             if (message.type === 'release') {
               await server!.release()
-              send({ type: 'released' })
+              send({ type: 'released', requestId: message.requestId })
             }
             if (message.type === 'exit') {
               await close()
@@ -355,7 +391,7 @@ if (process.argv[1] && resolvePath(process.argv[1]) === fileURLToPath(import.met
     process.on('SIGINT', shutdown)
     process.on('SIGTERM', shutdown)
     server = await prepareServer()
-    await server.go()
+    exitWhenStorageFails(await server.go())
     console.log(`Ultimate: ${server.url}`)
   }
 }

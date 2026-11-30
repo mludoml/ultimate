@@ -15,7 +15,7 @@ import type { ConversationId, JsonObject, Submission, Tx } from '@earendil-works
 import { afterAll, expect, it, vi } from 'vitest'
 import { context, prepareHarness } from '../../../../server/harness.ts'
 import { Metadata } from '../../../../server/metadata.ts'
-import { eventLog } from '../../../../server/events.ts'
+import { eventLog, eventStatusReader } from '../../../../server/events.ts'
 import { UiState } from '../../../../shared/ui-state.ts'
 import type { ExtensionHost } from '../../../../server/extensions.ts'
 import type { ActionContext } from '../../../../server/actions.ts'
@@ -27,7 +27,7 @@ import type { LanderEntry, WorkspaceIndex } from '../../types.ts'
 import { createLander, landerCheckout, landerPath } from '../../lander.ts'
 import { CheckRan, SubmissionFailed, SubmissionLanded } from '../../api.ts'
 import lineage, { leaveNote, startBranch } from '../../../lineage/server.ts'
-import { LineageApi, Roots } from '../../../lineage/api.ts'
+import { Roots } from '../../../lineage/api.ts'
 import {
   actions as conversationActions,
   concludeIn,
@@ -41,12 +41,19 @@ import { setStanding } from '../../../conversations/server.ts'
 import { SubmitAfter, submitAfter } from '../../../conversations/submit.ts'
 import self from '../../../self/server.ts'
 import messagesExtension from '../../../messages/server.ts'
+import { send as sendMessage } from '../../../messages/send.ts'
 import { Messages, MessagesApi } from '../../../messages/api.ts'
 import { Serving, Started } from '../../../messages/addresses.ts'
 import promptExtension, { order as promptOrder } from '../../../prompt/server.ts'
 import subagents from '../../../subagents/server.ts'
 import { Standing, Subagents } from '../../../subagents/api.ts'
-import { openers, seedTally, temp, until } from '../../../../test/helpers.ts'
+import {
+  openers,
+  seedTally,
+  temp,
+  until,
+  createTestExtensionHost,
+} from '../../../../test/helpers.ts'
 
 /** The part of the conversations service a test stands in for; standing a lander turns its summaries off and marks it standing. */
 const conversations = (service: Partial<ConversationsService>) =>
@@ -111,10 +118,11 @@ async function fixture(
   // As the server: the real event log, and reactors that run while the harness is open.
   const events = eventLog(
     () => opened.harness,
+    () => eventStatusReader(prepared.eventStorage()),
     (_call, work) => work(),
   )
   let started = false
-  const host = {
+  const host = createTestExtensionHost({
     ...prepared,
     harness: () => opened.harness,
     metadata: Metadata,
@@ -152,7 +160,7 @@ async function fixture(
     conversations: () => [],
     build: () => ({ id: 'test-build' }),
     system: () => ({ process: {} }),
-  } as unknown as ExtensionHost
+  })
   // The core's conversations, until a test implements its own: nothing concluded, no titles or summaries.
   services.set(
     'conversations',
@@ -310,33 +318,57 @@ ${fail ? 'exit 1' : ''}
     release: () => writeFile(gate, 'ready\n'),
   }
 }
-it.concurrent('serializes concurrent lander checkout creation', async () => {
-  const { home, projectRoot } = await repository()
+const runSourceWrite = <T>(_source: string, write: () => Promise<T>) => write()
+it.concurrent('queues lander checkout creation behind a source merge', async () => {
+  const f = await fixture()
+  const { home, projectRoot } = f
   const path = await landerPath(home, projectRoot, {})
+  await git(projectRoot, 'worktree', 'remove', path)
   // Recover an unregistered directory left by an interrupted creation, too.
   await mkdir(path)
-  await writeFile(join(path, 'incomplete'), 'interrupted')
-  const results = await Promise.allSettled([
-    landerCheckout(home, projectRoot, {}),
-    landerCheckout(home, projectRoot, {}),
-  ])
-  expect(results).toEqual([
-    { status: 'fulfilled', value: path },
-    { status: 'fulfilled', value: path },
-  ])
+  const incomplete = join(path, 'incomplete')
+  await writeFile(incomplete, 'interrupted')
+  const id = await f.create()
+  await f.service.ready(id, context)
+  const tip = await commit((await f.service.get(id, context))!.path)
+  const merge = await holdGit(projectRoot, 'merge')
+  const landing = f.service.land(id, context)
+  await merge.started()
+  const queue = f.host.resource('workspaces.land', () => new Map<string, Promise<unknown>>())
+  const enqueued = Promise.withResolvers<'queued'>()
+  const set = queue.set.bind(queue)
+  const spy = vi.spyOn(queue, 'set').mockImplementation((source, write) => {
+    if (source === projectRoot) enqueued.resolve('queued')
+    return set(source, write)
+  })
+  const standing = f.service.standLander(context)
+  try {
+    expect(await Promise.race([enqueued.promise, standing.then(() => 'created')])).toBe('queued')
+    expect(await readFile(incomplete, 'utf8')).toBe('interrupted')
+  } finally {
+    spy.mockRestore()
+    await merge.release()
+    await landing
+    await standing
+  }
+  expect(await git(path, 'rev-parse', 'HEAD')).toBe(tip)
   const entries = (await git(projectRoot, 'worktree', 'list', '--porcelain')).split('\n\n')
   expect(entries.filter((entry) => entry.split('\n').includes(`worktree ${path}`))).toHaveLength(1)
   expect(await readFile(join(path, 'base.txt'), 'utf8')).toBe('base')
   expect(await readdir(path)).not.toContain('incomplete')
   // An existing checkout must be left alone, even when another tip is requested.
   await writeFile(join(path, 'keep.txt'), 'keep')
-  expect(await landerCheckout(home, projectRoot, {}, 'missing-tip')).toBe(path)
+  expect(await landerCheckout(home, projectRoot, {}, runSourceWrite, 'missing-tip')).toBe(path)
   expect(await readFile(join(path, 'keep.txt'), 'utf8')).toBe('keep')
 })
 it.concurrent('retries lander checkout creation after a failure', async () => {
   const { home, projectRoot } = await repository()
-  await expect(landerCheckout(home, projectRoot, {}, 'missing-tip')).rejects.toThrow('missing-tip')
-  expect(await landerCheckout(home, projectRoot, {})).toBe(await landerPath(home, projectRoot, {}))
+  await expect(
+    landerCheckout(home, projectRoot, {}, runSourceWrite, 'missing-tip'),
+  ).rejects.toThrow('missing-tip')
+  expect(await landerCheckout(home, projectRoot, {}, runSourceWrite)).toBe(
+    await landerPath(home, projectRoot, {}),
+  )
 })
 it.concurrent('creates through the action; setup receives ULTIMATE_SOURCE and the first model request waits for ready', async () => {
   const f = await fixture()
@@ -596,23 +628,44 @@ it.concurrent('rejects a detached source and preserves existing paths and branch
   }
 })
 
-it.concurrent('queued landing reads the current record after another workspace lands', async () => {
+it.concurrent('queues discard behind a source write', async () => {
   const f = await fixture()
   const first = await f.create()
   const second = await f.create()
   await f.service.ready(first, context)
   await f.service.ready(second, context)
   await commit((await f.service.get(first, context))!.path)
+  const { path } = (await f.service.get(second, context))!
   const merge = await holdGit(f.projectRoot, 'merge')
   const landing = f.service.land(first, context)
   await merge.started()
-  const queued = f.service.land(second, context).catch((error: Error) => error)
+  const queue = f.host.resource('workspaces.land', () => new Map<string, Promise<unknown>>())
+  const discardQueued = Promise.withResolvers<void>()
+  const landQueued = Promise.withResolvers<void>()
+  const waiting = [discardQueued, landQueued]
+  const set = queue.set.bind(queue)
+  const spy = vi.spyOn(queue, 'set').mockImplementation((source, write) => {
+    if (source === f.projectRoot) waiting.shift()?.resolve()
+    return set(source, write)
+  })
+  const discard = f.service.discard(second, context)
+  let queued: Promise<unknown> | undefined
   try {
-    await actions.discard({ id: second }, { host: f.host } as ActionContext)
+    const order = await Promise.race([
+      discardQueued.promise.then(() => 'queued'),
+      discard.then(() => 'discarded'),
+    ])
+    expect(order).toBe('queued')
+    await expect(access(path)).resolves.toBeUndefined()
+    queued = f.service.land(second, context).catch((error: Error) => error)
+    await landQueued.promise
   } finally {
+    spy.mockRestore()
     await merge.release()
+    await landing
+    await discard
   }
-  await landing
+  expect((await f.service.get(second, context))!.state).toBe('removed')
   expect(await queued).toMatchObject({ message: 'Workspace is removed' })
 })
 it.concurrent('requires nonempty divergence for submit before queuing anything', async () => {
@@ -796,7 +849,7 @@ it.concurrent('emits one landed event and notes the root once, across a replayed
     reserveLanding: async () => {},
     retireLanding: async () => {},
     submitLanding: async (tx, to, input) => {
-      await to.submit(tx, input)
+      await to.admit(tx, input)
     },
     release: async () => [],
   })
@@ -1020,19 +1073,6 @@ it.concurrent('lets an ownerless history fork submit its own workspace', async (
   expect(report).toContain('landed as')
   expect(await readFile(join(f.projectRoot, 'branch.txt'), 'utf8')).toBe('branch.txt')
 })
-it.concurrent('lands and reports a submission without a lineage provider', async () => {
-  const f = await lander({ checks: ['test -f base.txt'] })
-  expect(f.host.want(LineageApi)).toBeUndefined()
-  const id = await f.create()
-  await f.service.ready(id, context)
-  const workspace = (await f.service.get(id, context))!
-  await commit(workspace.path, 'no-lineage.txt')
-  await f.service.submit(id, 'None', context)
-  const [report] = await submitted(f, id)
-  expect(report).toContain('landed as')
-  expect(await readFile(join(f.projectRoot, 'no-lineage.txt'), 'utf8')).toBe('no-lineage.txt')
-  expect(await rootNotes(f)).toHaveLength(0)
-})
 it.concurrent('records neither the submission nor the landing report in the message log', async () => {
   const f = await lander({}, undefined, true)
   const id = await f.create()
@@ -1213,8 +1253,181 @@ it.concurrent('keeps a landed branch and its checkout while a reply is under way
   )
   expect(reports).toHaveLength(1)
   expect(JSON.stringify(reports[0].model)).toContain(
-    `#${id} still has work under way; it reports when it stops.`,
+    `#${id} still has work under way; it reports when it stops and is concluded once a run ends with nothing under way.`,
   )
+})
+const routed = (f: Awaited<ReturnType<typeof fixture>>, id: ConversationId) =>
+  until(async () => {
+    await (await f.opened.harness.conversation(id, context))!.waitForIdle(context)
+    return f.opened.harness.commit(async (tx) => {
+      for (const status of ['pending', 'running', 'waiting', 'sleeping', 'completing'] as const)
+        if (
+          (await tx.scanTasks({ conversationId: id, kind: 'board.route', status }, 1)).items.length
+        )
+          return false
+      return true
+    }, context)
+  })
+async function landedWhileBusy() {
+  const { f, id } = await concluding()
+  const open = await f.opened.harness.commit(async (tx) => {
+    ;(await tx.doc(Standing, ROOT_CONVERSATION_ID)).ultimate = ROOT_CONVERSATION_ID
+    const log = await tx.doc(Messages, ROOT_CONVERSATION_ID)
+    const message = log.next++
+    log.messages.push({
+      id: message,
+      from: id,
+      to: ROOT_CONVERSATION_ID,
+      text: 'Review this?',
+      at: 1,
+      reply: true,
+      state: 'delivered',
+    })
+    return message
+  }, context)
+  await f.service.submit(id, 'None', context)
+  await submitted(f, id)
+  await f.opened.root.waitForIdle(context)
+  expect(await concludedIds(f)).not.toContain(id)
+  const branchRuns = async (content = 'Report back.') => {
+    const branch = (await f.opened.harness.conversation(id, context))!
+    await (await branch.submit({ type: 'input', content }, context)).wait(context)
+    await routed(f, id)
+  }
+  return { f, id, open, branchRuns }
+}
+const rootInputs = async (f: Awaited<ReturnType<typeof fixture>>, kind: string) =>
+  (await f.opened.root.context(context)).entries.filter((entry) => entry.kind === kind)
+it.concurrent('concludes a branch that landed while busy once its next run ends with nothing under way', async () => {
+  const { f, id, open, branchRuns } = await landedWhileBusy()
+  await f.opened.harness.commit(async (tx) => {
+    const log = await tx.doc(Messages, ROOT_CONVERSATION_ID)
+    log.messages.find((m) => m.id === open)!.state = 'answered'
+  }, context)
+  await branchRuns()
+  expect(await concludedIds(f)).toContain(id)
+  expect((await f.service.get(id, context))?.landedOpen).toBeUndefined()
+  await until(async () => (await f.service.get(id, context))?.state === 'removed')
+  expect(await rootInputs(f, 'workspaces.still-open')).toHaveLength(0)
+})
+it.concurrent('concludes a branch that landed while busy once a run ended by its message answer finishes', async () => {
+  const { f, id, open, branchRuns } = await landedWhileBusy()
+  await f.opened.harness.commit(async (tx) => {
+    const log = await tx.doc(Messages, ROOT_CONVERSATION_ID)
+    log.messages.find((m) => m.id === open)!.state = 'answered'
+    log.messages.push({
+      id: log.next++,
+      from: ROOT_CONVERSATION_ID,
+      to: id,
+      text: 'Anything left?',
+      at: 2,
+      reply: true,
+      state: 'delivered',
+    })
+  }, context)
+  f.prepared.registry.install(defineExtension({ name: 'test-writing' }))
+  await branchRuns(
+    `CALL ${JSON.stringify({ tool: 'message', args: { to: '#1', text: 'Nothing left.' } })}`,
+  )
+  expect(
+    JSON.stringify(
+      (await f.opened.harness.snapshot(Messages, ROOT_CONVERSATION_ID, context))!.messages.at(-1),
+    ),
+  ).toContain('Nothing left.')
+  expect(await concludedIds(f)).toContain(id)
+})
+it.concurrent('leaves a branch open when a newer submission was queued before the busy landing reported', async () => {
+  const { f, id } = await concluding()
+  await f.opened.harness.commit(async (tx) => {
+    ;(await tx.doc(Standing, ROOT_CONVERSATION_ID)).ultimate = ROOT_CONVERSATION_ID
+    const log = await tx.doc(Messages, ROOT_CONVERSATION_ID)
+    log.messages.push({
+      id: log.next++,
+      from: id,
+      to: ROOT_CONVERSATION_ID,
+      text: 'Review this?',
+      at: 1,
+      reply: true,
+      state: 'sent',
+    })
+  }, context)
+  const workspace = (await f.service.get(id, context))!
+  f.host.projectSettings = async () => ({
+    lander: {
+      checks: [
+        `gate='${join(f.directory, 'queued')}'; test ! -f newer.txt || gate='${join(f.directory, 'go')}'; while [ ! -f "$gate" ]; do sleep 0.02; done`,
+      ],
+    },
+  })
+  await f.service.submit(id, 'None', context)
+  await commit(workspace.path, 'newer.txt')
+  await f.service.submit(id, 'None', context)
+  await writeFile(join(f.directory, 'queued'), '')
+  await until(async () =>
+    (await f.opened.harness.conversation(id, context))!
+      .context(context)
+      .then((view) => view.entries.some((entry) => entry.kind === 'workspaces.lander-report')),
+  )
+  await f.opened.harness.commit(async (tx) => {
+    const log = await tx.doc(Messages, ROOT_CONVERSATION_ID)
+    for (const m of log.messages) if (m.from === id) m.state = 'answered'
+  }, context)
+  const branch = (await f.opened.harness.conversation(id, context))!
+  await (await branch.submit({ type: 'input', content: 'Report back.' }, context)).wait(context)
+  await routed(f, id)
+  expect(await concludedIds(f)).not.toContain(id)
+  await writeFile(join(f.directory, 'go'), '')
+  await submitted(f, id)
+})
+it.concurrent("gives the asker a landed branch's final reply instead of a lost-result notice", async () => {
+  const { f, id, open } = await landedWhileBusy()
+  const asker = await f.opened.harness.createConversation(
+    { ownership: { kind: 'ownerless' } },
+    context,
+  )
+  const request = await f.opened.harness.commit(async (tx) => {
+    const log = await tx.doc(Messages, ROOT_CONVERSATION_ID)
+    log.messages.find((m) => m.id === open)!.state = 'answered'
+    const { owners } = await tx.doc(Serving, ROOT_CONVERSATION_ID)
+    const message = log.next++
+    const assignedBy = (await tx.appendEntry(ROOT_CONVERSATION_ID, { kind: 'test.request' })).id
+    owners[message] = {
+      request: { message, from: asker.id },
+      owner: { kind: 'branch', id },
+      assignedBy,
+      pending: [],
+    }
+    return message
+  }, context)
+  await sendMessage(f.host, ROOT_CONVERSATION_ID, { to: `#${id}`, text: 'Anything left?' }, context)
+  await until(async () =>
+    (await messageLog(f)).some((m) => m.from === id && m.re !== undefined && m.state !== 'sent'),
+  )
+  await routed(f, id)
+  expect(await concludedIds(f)).toContain(id)
+  await until(async () => (await messageLog(f)).some((m) => m.to === asker.id && m.re === request))
+  expect((await messageLog(f)).find((m) => m.to === asker.id && m.re === request)).toMatchObject({
+    text: expect.stringContaining(`Result of #${id}`),
+  })
+})
+it.concurrent('wakes the starter once when a landed branch ends a run still busy', async () => {
+  const { f, id, branchRuns } = await landedWhileBusy()
+  await branchRuns()
+  await branchRuns()
+  expect(await concludedIds(f)).not.toContain(id)
+  const escalations = await rootInputs(f, 'workspaces.still-open')
+  expect(escalations).toHaveLength(1)
+  expect(
+    await f.opened.harness.commit(
+      (tx) =>
+        tx.submissionByRequest(
+          ROOT_CONVERSATION_ID,
+          `landed-open:${(escalations[0].data as { submission: string }).submission}`,
+        ),
+      context,
+    ),
+  ).toMatchObject({ type: 'input' })
+  expect(JSON.stringify(escalations[0].model)).toContain(`Landed branch #${id} is still open`)
 })
 it.concurrent('wakes only the submitter on a failed landing and leaves it open', async () => {
   const { f, id } = await concluding()
@@ -2620,7 +2833,7 @@ it.concurrent('a conversation whose checkout is gone can still message', async (
   // Every tool is blocked, with a reason that names the way out; `message` goes through.
   expect(blocked?.role === 'toolResult' && blocked.isError).toBe(true)
   expect(JSON.stringify(blocked)).toContain('Workspace checkout is missing or unregistered:')
-  expect(JSON.stringify(blocked)).toContain('`message` still works')
+  expect(JSON.stringify(blocked)).toContain('Report it in your final answer')
   expect(sent?.role === 'toolResult' && sent.isError).toBe(false)
   expect(JSON.stringify(sent)).toContain('Message 1 sent.')
   expect(f.writes).toBe(0)

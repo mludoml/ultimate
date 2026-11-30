@@ -8,6 +8,7 @@ export {
   defineWebExtension,
   docRef,
   events,
+  holdReload,
   notify,
   provide,
   ROOT,
@@ -21,8 +22,9 @@ export {
 } from './hooks.ts'
 export {
   closePanel,
-  composerImages,
+  composerDraft,
   covered,
+  dismissMissingConversation,
   fillComposer,
   focusComposer,
   getConversation,
@@ -49,6 +51,7 @@ export {
   useDocKind,
   useDocOf,
   useExtensionUiState,
+  useEnabled,
   useExtensions,
   useModels,
   useNotices,
@@ -60,9 +63,11 @@ export {
   useSystem,
   useTasks,
   useUiState,
+  perViewerUiState,
   useViewport,
 } from './hooks.ts'
 export {
+  AnswerSpeaker,
   codeBlockRenderers,
   ComposerPlaceholder,
   ComposerRedirect,
@@ -70,6 +75,8 @@ export {
   ConversationKind,
   ConversationScope,
   createTranscriptFrame,
+  Dictation,
+  DictationShortcut,
   documentItems,
   EmptyTranscript,
   entryRenderers,
@@ -82,11 +89,14 @@ export {
   messageItems,
   MessageReference,
   ParkedRuns,
+  PromptRecorder,
   provisionsOf,
   RunStart,
   toolLine,
   toolRenderers,
   Transcript,
+  TranscriptMark,
+  TranscriptMarks,
   useCompact,
   useTranscript,
   useTranscriptElements,
@@ -101,7 +111,13 @@ export {
   formatBytes,
   formatDuration,
   formatKeys,
+  holdEscape,
+  listShortcuts,
+  onShortcutsChanged,
   pageAgent,
+  registerShortcut,
+  sameKeys,
+  useShortcut,
   formatTime,
   formatTokens,
   isMac,
@@ -120,6 +136,11 @@ export type {
   CompactRow,
   CompactSummaryProps,
   ComposerTarget,
+  DictationSink,
+  DictationTake,
+  PromptBoxProps,
+  PromptInput,
+  UploadSource,
   ConversationState,
   ConversationSummary,
   DocumentItem,
@@ -207,13 +228,27 @@ export { useToolDuration } from '../app/tool-call.solid.tsx'
  * in `failures`, an element the caller places, when given.
  */
 export { useAllProvided } from './contribution.solid.tsx'
+/** Point values with their providing extension and version, for rendering them in the provider's scope. */
+export { useAllProvidedEntries } from './contribution.solid.tsx'
 /** The value the last provider in discovery order gives for `point`; `failures` as above. */
 export { useProvided } from './contribution.solid.tsx'
 /** Building blocks of surfaces; see docs/extensions/surfaces.md. */
 export { Header } from '../app/header.solid.tsx'
 export { Conversation, Dock, Panels, Sidebar, StatusLine } from '../app/shell.solid.tsx'
+/**
+ * The transcript of the scoped or shown conversation alone, without its prompt box; `dock` uses the narrow column side
+ * chats use. Only the conversation's own entries show, so a fork hides the history it inherited.
+ */
+export { Transcript as ConversationTranscript } from '../app/transcript.solid.tsx'
 /** The prompt box of the scoped or shown conversation alone, without its transcript; wrap it in `ComposerRedirect` to send elsewhere. */
 export { Composer } from '../app/composer.solid.tsx'
+/**
+ * A prompt box on its own: text, paste and drop, attachment chips, dictation and the record slot, with Keel's hairline.
+ * `draft` keys its durable draft, `onSubmit(input)` sends it (a rejection keeps the draft and shows the error), `accepts`
+ * picks inline images and uploaded files.
+ */
+export { PromptBox } from '../app/prompt-box.solid.tsx'
+export { ToolCallBlock } from '../app/tool-call.solid.tsx'
 /** An extension's failure, inline or as a block with a report button, as the shell shows it. */
 export { ErrorCard } from '../app/error-card.solid.tsx'
 /** A contribution's `icon` (a panel's, a surface's) with `class`. */

@@ -9,8 +9,8 @@ import {
   languageOf,
   limits,
   reviewText,
-} from '../comments.ts'
-import { sha256 } from '../sha256.ts'
+} from '../comments.shared.ts'
+import { sha256 } from '../sha256.shared.ts'
 
 const bytes = (text: string) => new TextEncoder().encode(text).length
 
@@ -83,7 +83,7 @@ it('drops a blank note and refuses a review without a spec', () => {
 })
 
 /** What the server accepts as a UI state key (server/api.ts `validUiKey`), with the `ext.review.` prefix. */
-const valid = (key: string) => `ext.review.${key}`.length <= 200 && /^[A-Za-z0-9_.:-]+$/.test(key)
+const valid = (key: string) => `ext.review.${key}`.length <= 200 && /^[A-Za-z0-9_.:@+-]+$/.test(key)
 
 it('keeps drafts apart per spec and per worktree, in keys UI state accepts', () => {
   const keys = [

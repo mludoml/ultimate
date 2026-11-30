@@ -15,6 +15,7 @@ import { ClassifyApi } from './api.ts'
 import { Judge } from '../messages/api.ts'
 import { judge } from './judge.ts'
 import type { ClassifyAnswer, ClassifyService } from './api.ts'
+import { checkpointEvery } from '../../shared/checkpoint.ts'
 
 export const secrets = [
   {
@@ -42,7 +43,7 @@ const PauseDoc = defineDoc<{ pause?: Pause }>({
   history: 'latest',
   fork: 'initial',
   initial: () => ({}),
-  checkpointWhen: () => false,
+  checkpointWhen: checkpointEvery(100),
 })
 const keyId = (key: string) => createHash('sha256').update(key).digest('hex').slice(0, 16)
 
@@ -93,7 +94,7 @@ export default function classify(host: ExtensionHost) {
     host.notice(`TypeSafe: ${reason}; classification paused for ${cooldownMs / 60_000} minutes`)
   }
 
-  // Pi upstream: @earendil-works/pi-coding-agent@1.6.0 src/core/model-runtime.ts — native provider registration replaces Pi's remote catalog overlay. Drop when Pi exposes that overlay to native registrations.
+  // Pi upstream: @earendil-works/pi-coding-agent@1.7.0 src/core/model-runtime.ts — native provider registration replaces Pi's remote catalog overlay. Drop when Pi exposes that overlay to native registrations.
   const builtIn = typesafeProvider()
   const classifyWithPi = builtIn.classify?.bind(builtIn)
   const auth = builtIn.auth.apiKey

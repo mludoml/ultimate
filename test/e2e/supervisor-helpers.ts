@@ -2,14 +2,7 @@ import { spawn } from 'node:child_process'
 import type { ChildProcess } from 'node:child_process'
 import { once } from 'node:events'
 import { cp, readFile, writeFile } from 'node:fs/promises'
-import {
-  temp,
-  removeTemp,
-  sourceCopy,
-  cleanEnv,
-  until,
-  attach as attachStream,
-} from '../helpers.ts'
+import { temp, sourceCopy, cleanEnv, until, attach as attachStream } from '../helpers.ts'
 import { join } from 'node:path'
 import type { ConversationView } from '@earendil-works/pi-durable'
 import { afterAll, afterEach } from 'vitest'
@@ -51,26 +44,26 @@ afterAll(async () => {
 })
 
 export const children: ChildProcess[] = []
-export const homes: string[] = []
 const streams: { close(): Promise<void> }[] = []
 afterEach(async () => {
   // Every list before the first await, so a hook past its timeout cannot stop or delete the next test's.
   const closing = streams.splice(0)
   const stopping = children.splice(0)
-  const taken = homes.splice(0)
-  for (const stream of closing) await stream.close()
-  for (const child of stopping) {
-    if (child.exitCode !== null || child.signalCode !== null) continue
-    const exited = once(child, 'exit')
-    child.kill('SIGTERM')
-    await exited
-  }
-  for (const home of taken) await removeTemp(home)
-})
+  await Promise.all(closing.map((stream) => stream.close()))
+  await Promise.all(
+    stopping.map(async (child) => {
+      if (child.exitCode !== null || child.signalCode !== null) return
+      const exited = once(child, 'exit')
+      child.kill('SIGTERM')
+      await exited
+    }),
+  )
+}, 20_000)
 export const copies = new Map<string, string>()
-export async function launch(home: string) {
+export async function launch(home: string, prepare?: (root: string) => Promise<void>) {
   const ultimateRoot = copies.get(home) ?? (await sourceCopy(home))
   copies.set(home, ultimateRoot)
+  await prepare?.(ultimateRoot)
   model ??= await scriptedModel(answer)
   // Pi locks files in its agent directory and waits 30 s before taking over a lock left by a SIGKILLed core, as long as
   // fixture() waits for a boot: each home gets its own copy, so one test's killed core cannot stall the next test's.
@@ -102,10 +95,9 @@ export async function launch(home: string) {
   })
   return { child, ultimateRoot, output: () => output }
 }
-export async function fixture() {
+export async function fixture(prepare?: (root: string) => Promise<void>) {
   const home = await temp('ultimate-supervisor-')
-  homes.push(home)
-  const running = await launch(home)
+  const running = await launch(home, prepare)
   await until(() => running.output().includes('Ultimate: http://'))
   return { ...running, home, url: /Ultimate: (http:\/\/[^\s]+)/.exec(running.output())![1] }
 }

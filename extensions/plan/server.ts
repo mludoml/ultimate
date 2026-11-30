@@ -1,4 +1,4 @@
-import { parseConversationId, offsetEntryId } from '../../lib/ids.ts'
+import { parseConversationId, offsetEntryId } from '../../lib/ids.shared.ts'
 import type { ConversationId, Cursor, EntryId, JsonObject, Tx } from '@earendil-works/pi-durable'
 import { randomUUID } from 'node:crypto'
 import { arr, int, obj, opt, str } from '@earendil-works/pi-schema'
@@ -16,10 +16,11 @@ import type { ExtensionHost } from '../../server/extensions.ts'
 import { Branch } from '../lineage/api.ts'
 import { SubmissionLanded } from '../workspaces/api.ts'
 import { PlanApi } from './api.ts'
-import { confirmed, criteriaCounts, criteriaOfBody, currentEpic, raise } from './progress.ts'
+import { confirmed, criteriaCounts, criteriaOfBody, currentEpic, raise } from './progress.shared.ts'
 import { PlanDoc, ProgressDoc, TaskIndexDoc } from './refs.ts'
 import type { EpicProgress, Estimate } from './refs.ts'
 import { safeToRerun } from '../../lib/replay.ts'
+import { checkpointEvery } from '../../shared/checkpoint.ts'
 
 export type Task = {
   key: string
@@ -44,7 +45,7 @@ export type Epic = {
 }
 export const Plan = defineDoc<{ next: number; epics: Record<string, Epic> }>({
   kind: PlanDoc.kind,
-  checkpointWhen: () => false,
+  checkpointWhen: checkpointEvery(100),
   version: 1,
   scope: 'conversation',
   history: 'rewindable',
@@ -60,7 +61,7 @@ export type TaskLink = {
 }
 export const TaskIndex = defineDoc<{ children: Record<string, TaskLink> }>({
   kind: TaskIndexDoc.kind,
-  checkpointWhen: () => false,
+  checkpointWhen: checkpointEvery(100),
   version: 1,
   scope: 'conversation',
   history: 'latest',
@@ -69,7 +70,7 @@ export const TaskIndex = defineDoc<{ children: Record<string, TaskLink> }>({
 })
 export const Progress = defineDoc<{ epics: Record<string, EpicProgress> }>({
   kind: ProgressDoc.kind,
-  checkpointWhen: () => false,
+  checkpointWhen: checkpointEvery(100),
   version: 1,
   scope: 'conversation',
   history: 'latest',
@@ -79,7 +80,7 @@ export const Progress = defineDoc<{ epics: Record<string, EpicProgress> }>({
 export const docs = [Plan, TaskIndex, Progress]
 const AtomicEditReceipt = defineDoc<{ results: Record<string, string> }>({
   kind: 'ultimate.plan.receipt',
-  checkpointWhen: () => false,
+  checkpointWhen: checkpointEvery(100),
   version: 1,
   scope: 'task',
   initial: () => ({ results: {} }),
@@ -128,7 +129,7 @@ async function indexAndNameChildren(
 
 export const Started = defineDoc<{ started?: true }>({
   kind: 'plan.started',
-  checkpointWhen: () => false,
+  checkpointWhen: checkpointEvery(100),
   version: 1,
   scope: 'conversation',
   history: 'latest',
@@ -224,7 +225,7 @@ export default (host: ExtensionHost) => {
   return defineExtension({
     name: 'plan',
     hooks: [
-      // Pi upstream: @earendil-works/pi-durable@1.6.0 — patched transactional beforeInput hook.
+      // Pi upstream: @earendil-works/pi-durable@1.7.0 — patched transactional beforeInput hook.
       hook(GenerationTask, {
         beforeInput: async (_input, { tx, conversationId }) => {
           if ((await tx.doc(Started, conversationId)).started) return undefined
@@ -263,7 +264,7 @@ export default (host: ExtensionHost) => {
       defineTool({
         name: 'plan',
         description:
-          'Maintain the durable epic/task ledger. The tool assigns keys: epics E1, E2; tasks E1.1, E1.2. Use only keys a call has returned: wait for create/add results before calls that reference them (epic, deps, key), never in the same parallel batch. create {title,body}; add {epic,title,role,description,deps?}; update {key,status?,title?,description?,body?,child?,verdict?,met?} replaces only the fields given (description, body and met whole: show first to extend them); in codemode every action returns the object; note {key,text} notes a task only (E1.1, not E1; record on an epic with update verdict or body); show {key?} reads an epic, task, or the whole ledger. Epic bodies use Request, Selected approach, Intent, Scope (in/out), binary Acceptance criteria, Implementation, Verification, Risks. Task descriptions use Outcome, Scope, Non-goals, Files, Acceptance criteria with a verification command, Constraints. Epic statuses: planning, in_progress, done, blocked. Task statuses: backlog, todo, in_progress, in_review, done, blocked, canceled. child links a conversation number; deps are task keys. body is epic-only; verdict records evidence on either an epic or a task; met lists the numbers of the epic acceptance criteria you verified. Children read the root coordinator’s ledger with show; only that coordinator can edit it. Read full plans with show; the prompt contains only a compact ledger.',
+          'The durable epic/task ledger. Keys are assigned: epics E1, tasks E1.1; use only keys a call returned, so wait for create/add before calls that reference them. create {title, body}; add {epic, title, role, description, deps?}; update {key, …} replaces only the fields given (body, description and met whole: show first to extend); note {key, text} on a task; show {key?}. Epic body: Request, Selected approach, Intent, Scope (in/out), binary Acceptance criteria, Implementation, Verification, Risks. Task description: Outcome, Scope, Non-goals, Files, Acceptance criteria with a verification command, Constraints. Epic statuses: planning, in_progress, done, blocked; task statuses: backlog, todo, in_progress, in_review, done, blocked, canceled. verdict records evidence; met lists the epic criteria you verified; child links a conversation. Children read the ledger with show; only its coordinator edits it.',
         ...safeToRerun(
           'A memoized receipt id records the result in the same transaction as the ledger change.',
         ),

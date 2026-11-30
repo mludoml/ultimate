@@ -6,8 +6,9 @@ import { mkdir, realpath } from 'node:fs/promises'
 import { parseArgs } from 'node:util'
 import { projectHome } from '../lib/project-paths.ts'
 import { acquireLock, readOwner, retireStorageOwner } from '../lib/lock.ts'
-import { deadline, pace } from '../lib/timers.ts'
+import { deadline, pace } from '../lib/timers.shared.ts'
 import { watch, existsSync, readdirSync, readFileSync } from 'node:fs'
+import { closeOnWatchError } from '../lib/watch.ts'
 import { homedir } from 'node:os'
 import { watchRoots } from '../server/watch-roots.ts'
 import { join, resolve as resolvePath } from 'node:path'
@@ -324,14 +325,10 @@ async function kill(core: Core) {
 }
 async function exit(core: Core) {
   if (core.child.exitCode !== null || core.child.signalCode !== null) return
-  const expiresAt = Date.now() + 10000
   try {
-    const released = wait(core, 'released', undefined, 10000)
-    send(core, { type: 'release' })
-    await released
     const exited = once(core.child, 'exit')
     send(core, { type: 'exit' })
-    await Promise.race([exited, pace(Math.max(0, expiresAt - Date.now()))])
+    await Promise.race([exited, pace(10000)])
   } catch {
     await kill(core)
     return
@@ -468,8 +465,8 @@ async function swap(old: Core, requestId: string, previousBuild?: BuildInfo) {
     active = undefined
     display.lifecycle('swapping')
     released = true
-    const release = wait(old, 'released', undefined, 10000)
-    send(old, { type: 'release' })
+    const release = wait(old, 'released', requestId, 10000)
+    send(old, { type: 'release', requestId })
     await release
     await start(next)
     await exit(old)
@@ -484,6 +481,9 @@ async function swap(old: Core, requestId: string, previousBuild?: BuildInfo) {
       send(old, { type: 'reacquire', error: stderr })
       try {
         await wait(old, 'ready')
+        old.messages = old.messages.filter(
+          (message) => !(message.type === 'released' && message.requestId === requestId),
+        )
         active = old
         display.lifecycle('ready', { generation: old.generation, pid: old.child.pid })
         for (const report of old.reports.values()) display.report(report)
@@ -546,14 +546,20 @@ const retry = () => {
     )
   }
 }
+function watchForRetry(directory: string) {
+  const watcher = watch(directory, { recursive: true }, retry)
+  return closeOnWatchError(watcher, directory, (message, error) => {
+    display.log('error', 'supervisor', `${message} ${String(error)}`)
+  })
+}
 const watchers = ['server', 'shared', 'extensions'].map((directory) =>
-  watch(join(ultimateRoot, directory), { recursive: true }, retry),
+  watchForRetry(join(ultimateRoot, directory)),
 )
 const projectConfig = join(projectRoot, '.ultimate')
 let configWatcher: ReturnType<typeof watch> | undefined
 const watchConfig = () => {
   configWatcher?.close()
-  configWatcher = watch(projectConfig, { recursive: true }, retry)
+  configWatcher = watchForRetry(projectConfig)
   retry()
 }
 if (existsSync(projectConfig)) watchConfig()

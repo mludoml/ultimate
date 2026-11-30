@@ -1,9 +1,9 @@
-import { parseConversationId } from '../../../lib/ids.ts'
+import { parseConversationId } from '../../../lib/ids.shared.ts'
 import type { JsonObject, TaskGraph, ConversationId } from '@earendil-works/pi-durable'
 import { applyImmutable } from '@earendil-works/chord/delta'
-import { deadline, nextTurn, retryAfter } from '../../../lib/timers.ts'
-import { keepLast } from '../../../lib/errors.ts'
-import type { Cancel } from '../../../lib/timers.ts'
+import { deadline, nextTurn, retryAfter } from '../../../lib/timers.shared.ts'
+import { keepLast } from '../../../lib/errors.shared.ts'
+import type { Cancel } from '../../../lib/timers.shared.ts'
 import type { JsonValue } from '@earendil-works/chord/json'
 import { MAX_SUBSCRIPTION_BATCH_BYTES } from '../../../shared/protocol.ts'
 import type {
@@ -38,6 +38,8 @@ export interface State {
   connection: Connection
   /** The conversation the stream should show; the server's root when absent. */
   requested?: ConversationId
+  /** The last conversation id refused with a 404, retained until dismissed. */
+  missing?: ConversationId
   /** The shown conversation's replica: snapshot plus every applied ops batch. */
   view?: StreamedView
   /** `view` is what this tab showed of the requested conversation before; its stream's snapshot replaces it. */
@@ -50,6 +52,10 @@ export interface State {
   docsOf: Readonly<Record<number, Docs>>
   /** The root conversation's `ultimate.ui` document, once streamed; read it through `uiState`. */
   shared?: Readonly<Record<string, JsonValue>>
+  /** The Tailscale login this page's requests carry through Tailscale Serve; absent on loopback. */
+  login?: string
+  /** Whose view this tab shows, as an extension named it (`host.viewers`); absent for the shared view. */
+  viewer?: string
   system?: SystemInfo
   conversations: readonly ConversationSummary[]
   tasks?: TaskGraph
@@ -80,6 +86,7 @@ const jsonBytes = (value: unknown) => utf8Bytes.encode(JSON.stringify(value)).by
 const EMPTY_BATCH_BYTES = jsonBytes({ subscribe: [], unsubscribe: [] })
 const names = [
   'stream',
+  'viewer',
   'system',
   'conversations',
   'view',
@@ -203,6 +210,11 @@ export function createStore(options: StoreOptions = {}) {
 
   function handle(name: keyof ServerEvents, data: unknown) {
     switch (name) {
+      case 'viewer': {
+        const { viewer } = data as ServerEvents['viewer']
+        if (state.viewer !== viewer) set({ viewer })
+        break
+      }
       case 'stream':
       case 'view':
       case 'read':
@@ -581,15 +593,10 @@ export function createStore(options: StoreOptions = {}) {
       return
     }
     const requested = state.requested
-    const requestedConversationNeverOpened =
-      key === `${shownKey()}:view` &&
-      status === 404 &&
-      requested !== undefined &&
-      (!state.view || state.restored)
-    if (requestedConversationNeverOpened) {
+    if (status === 404 && requested !== undefined && key === `${shownKey()}:view`) {
       retireShownUntilReconcile()
       recentViewsWithRawSnapshots.delete(requested)
-      set({ requested: undefined, view: undefined, restored: false, docs: {} })
+      set({ requested: undefined, missing: requested, view: undefined, restored: false, docs: {} })
       options.onFallback?.()
       reconcile()
     } else
@@ -686,7 +693,9 @@ export function createStore(options: StoreOptions = {}) {
             raw.slice(cut + 1),
           )
         } else if (name === 'stream') {
-          streamId = (JSON.parse(raw) as ServerEvents['stream']).id
+          const handshake = JSON.parse(raw) as ServerEvents['stream']
+          streamId = handshake.id
+          if (state.login !== handshake.login) set({ login: handshake.login })
           abortActiveFlush()
           flushing = false
           flushQueued = false
@@ -761,6 +770,10 @@ export function createStore(options: StoreOptions = {}) {
         docs: {},
       })
       scheduleReconcile()
+    },
+
+    dismissMissingConversation(id: ConversationId) {
+      if (state.missing === id) set({ missing: undefined })
     },
 
     watchConversation(id: ConversationId) {

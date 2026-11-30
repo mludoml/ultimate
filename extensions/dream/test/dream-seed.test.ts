@@ -1,10 +1,10 @@
 import type { Tx, ConversationId } from '@earendil-works/pi-durable'
-import { join } from 'node:path'
+import { basename, join } from 'node:path'
 import type { JsonValue } from '@earendil-works/chord/json'
 import { fauxProvider } from '@earendil-works/pi-ai/providers/faux'
 import { configure, ROOT_CONVERSATION_ID } from '@earendil-works/pi-durable'
 import { afterEach, expect, it, vi } from 'vitest'
-import { requestChapter } from '../../../lib/chapters.ts'
+import { prepareChapterRequest } from '../../../lib/chapters.ts'
 import { writeJson } from '../../../lib/json-file.ts'
 import { context, prepareHarness } from '../../../server/harness.ts'
 import type { OpenHost } from '../../../server/harness.ts'
@@ -13,23 +13,30 @@ import type { ActionContext } from '../../../server/actions.ts'
 import { Metadata } from '../../../server/metadata.ts'
 import { docs as lineageDocs } from '../../lineage/server.ts'
 import { Messages } from '../../messages/api.ts'
-import { Todos } from '../../todos/server.ts'
+import todosExtension, { Todos } from '../../todos/server.ts'
 import { Standing, SubagentsApi } from '../../subagents/api.ts'
 import automations, { actions as automationActions, Automations } from '../../automations/server.ts'
-import type { Automation } from '../../automations/types.ts'
-import type { Seed } from '../types.ts'
+import type { Automation } from '../../automations/types.shared.ts'
+import type { Seed } from '../types.shared.ts'
 import dream, { Next } from '../server.ts'
 import { applySeed, buildSeed, SeedState, writeSeed } from '../seed.ts'
 import { CloudApi } from '../../cloud/api.ts'
 import type { CloudService, LastBackup } from '../../cloud/api.ts'
-import { openers, temp, until, eventHost } from '../../../test/helpers.ts'
+import {
+  apis,
+  openers,
+  temp,
+  until,
+  eventHost,
+  createTestExtensionHost,
+} from '../../../test/helpers.ts'
 
 const openedHosts: OpenHost[] = []
 afterEach(async () => {
   for (const opened of openedHosts.splice(0)) await opened.close()
 })
 
-async function fixture() {
+async function fixture({ todos = true } = {}) {
   const home = await temp('ultimate-dream-seed-')
   const prepared = await prepareHarness({
     ultimateRoot: home,
@@ -40,9 +47,8 @@ async function fixture() {
   let opened: OpenHost
   const lifecycle = openers()
   let scripts: (Seed['scripts'][number] & { enabled: boolean })[] = []
-  /** A faked `CloudApi`: never the real Worker. */
-  let cloud: CloudService | undefined
-  const tokens = [...lineageDocs, Messages, Todos, Next]
+  const services = apis()
+  const tokens = [...lineageDocs, Messages, Next]
   const resources = new Map<string, unknown>()
   const invoke = vi.fn<ExtensionHost['invoke']>(async (extension, action, args) => {
     if (extension !== 'automations' || !['list', 'create', 'describe'].includes(action))
@@ -57,7 +63,7 @@ async function fixture() {
         ]
       : result
   })
-  const host = {
+  const host = createTestExtensionHost({
     ...prepared,
     get chapter() {
       return prepared.chapter
@@ -69,7 +75,7 @@ async function fixture() {
     },
     metadata: Metadata,
     ...eventHost(() => opened.harness, 'automations'),
-    implement: () => {},
+    implement: services.implement,
     onClose: () => {},
     projectSetup: async () => ({ decision: false }),
     extensions: () => [{ name: 'subagents', enabled: true }],
@@ -79,7 +85,7 @@ async function fixture() {
     onOpen: lifecycle.onOpen,
     react: () => {},
     notice: () => {},
-    want: (api: { name: string }) => (api.name === CloudApi.name ? cloud : undefined),
+    want: services.want,
     need: () => ({
       residents: async () => [{ name: 'ultimate', description: '' }],
       standing: async () =>
@@ -94,8 +100,9 @@ async function fixture() {
         }, context),
     }),
     invoke,
-  } as unknown as ExtensionHost
+  })
   prepared.registry.install(automations(host))
+  if (todos) prepared.registry.install(todosExtension(host))
   prepared.registry.install(dream(host))
   const open = async () => {
     opened = await prepared.open(false)
@@ -130,7 +137,8 @@ async function fixture() {
       scripts = items
     },
     cloud: (service: CloudService | undefined) => {
-      cloud = service
+      if (service) services.implement(CloudApi, service)
+      else services.provided.delete(CloudApi.name)
     },
     async source() {
       // Fall asleep is prepared in @ultimate's conversation: it exists before the seed is built.
@@ -151,12 +159,14 @@ async function fixture() {
           // A valid slug that a plain object would shadow with its prototype's.
           constructor: { kind: 'fact', line: 'Builds', body: 'Constructors.', updated: 30 },
         }
-        const todos = await tx.doc(Todos, ROOT_CONVERSATION_ID)
-        todos.items.push(
-          { id: 1, text: 'Keep this', owner: 'ultimate', at: 1 },
-          { id: 2, text: 'Finished', owner: 'user', at: 1, done: 2 },
-        )
-        todos.next = 3
+        if (todos) {
+          const list = await tx.doc(Todos, ROOT_CONVERSATION_ID)
+          list.items.push(
+            { id: 1, text: 'Keep this', owner: 'ultimate', at: 1 },
+            { id: 2, text: 'Finished', owner: 'user', at: 1, done: 2 },
+          )
+          list.next = 3
+        }
         const board = await tx.doc(Messages, ROOT_CONVERSATION_ID)
         for (const [id, state] of [
           [100, 'delivered'],
@@ -171,7 +181,17 @@ async function fixture() {
             at: 1,
             reply: true,
             state,
-            questions: [{ text: `Choose ${id}?`, kind: 'confirm' }],
+            questions: [
+              { text: `Choose ${id}?`, kind: 'confirm' },
+              {
+                text: `Which ${id}?`,
+                kind: 'choice',
+                options: [
+                  { key: 'a', label: 'Keep', detail: 'Stays as is.' },
+                  { key: 'b', label: 'Drop', recommended: true },
+                ],
+              },
+            ],
           })
         }
         // Open, asking no questions of its own: the message itself is the question.
@@ -215,7 +235,7 @@ it('carries the seed into a fresh chapter once, including user memory, the hando
   expect(seed.counts).toEqual({
     memories: 3,
     todos: 1,
-    questions: 2,
+    questions: 3,
     automations: 1,
     scripts: 2,
   })
@@ -226,6 +246,14 @@ it('carries the seed into a fresh chapter once, including user memory, the hando
   })
   expect(seed.questions).toEqual([
     { text: 'Choose 100?', ref: '#100' },
+    {
+      text: 'Which 100?',
+      ref: '#100',
+      options: [
+        { key: 'a', label: 'Keep' },
+        { key: 'b', label: 'Drop', recommended: true },
+      ],
+    },
     { text: 'Question 103', ref: '#103' },
   ])
   expect(seed.todos).toEqual([{ text: 'Keep this', owner: 'ultimate' }])
@@ -234,7 +262,7 @@ it('carries the seed into a fresh chapter once, including user memory, the hando
   ])
   await writeSeed(join(f.home, 'chapters', 'fresh-roots'), seed)
   await f.close()
-  await requestChapter(f.home, 'fresh-roots')
+  await prepareChapterRequest(f.home, 'fresh-roots')()
   await f.open()
   const contents = async () => ({
     memory: (await f.harness.snapshot(
@@ -252,13 +280,17 @@ it('carries the seed into a fresh chapter once, including user memory, the hando
   expect(after.todos.items.map(({ text, owner }) => ({ text, owner }))).toEqual([
     { text: 'Keep this', owner: 'ultimate' },
     { text: 'Open question (the-beginning#100): Choose 100?', owner: 'user' },
+    {
+      text: 'Open question (the-beginning#100): Which 100? · options: a) Keep; b) Drop (recommended)',
+      owner: 'user',
+    },
     { text: 'Open question (the-beginning#103): Question 103', owner: 'user' },
     {
-      text: 'Recreate script A1 (Watch it): Watch the build · prompt: Summarise',
+      text: `Recreate script A1 (Watch it): Watch the build · prompt: Summarise · tested run file and state: ${join(f.home, '.ultimate/automations', basename(f.home), 'A1')}/run and state/`,
       owner: 'ultimate',
     },
   ])
-  expect(after.todos.next).toBe(5)
+  expect(after.todos.next).toBe(6)
   expect(after.seed.applied).toBeGreaterThan(0)
   expect(after.seed.automations).toEqual(['Daily'])
   const chapterEntries = async () => {
@@ -285,7 +317,7 @@ it('carries the seed into a fresh chapter once, including user memory, the hando
   expect(JSON.stringify(entry.model)).toContain(PREPARED.handoff)
   expect(JSON.stringify(entry.model)).toContain('continue that work')
   expect(JSON.stringify(entry.model)).toContain(
-    '3 memories, 1 todos, 2 questions, 1 automations, 2 scripts',
+    '3 memories, 1 todos, 3 questions, 1 automations, 2 scripts',
   )
   // Simulate the crash window: creation committed but dream did not record its automation receipt.
   await f.harness.commit(async (tx) => {
@@ -335,7 +367,7 @@ it.each(['on', 'off'] as const)(
     f.cloud({ status: async () => status, backup, lastBackup: async () => last })
     await writeSeed(join(f.home, 'chapters', 'fresh-roots'), seed)
     await f.close()
-    await requestChapter(f.home, 'fresh-roots')
+    await prepareChapterRequest(f.home, 'fresh-roots')()
     await f.open()
     if (status === 'on') await until(() => last !== undefined)
     // A facet reload and a later restart open the chapter again: its backup is recorded, so none follows.
@@ -414,7 +446,7 @@ it('carries event and standing context triggers, but leaves numeric context targ
   })
   await writeSeed(join(f.home, 'chapters', 'triggers'), seed)
   await f.close()
-  await requestChapter(f.home, 'triggers')
+  await prepareChapterRequest(f.home, 'triggers')()
   await f.open()
   await applySeed(f.host)
   const carried = await automationActions.list(null, { host: f.host } as ActionContext)
@@ -491,44 +523,30 @@ it('keeps a running chapter change when a facet reload runs onOpen again', async
   expect((await f.harness.snapshot(Next, ROOT_CONVERSATION_ID, context))!.sleep).toEqual(sleep)
 })
 
-it('rolls back the entire application when a required document is unavailable', async () => {
-  const f = await fixture()
+it('seeds a chapter without the optional to-dos extension', async () => {
+  const f = await fixture({ todos: false })
   await f.source()
   const seed = await buildSeed(f.host, PREPARED)
-  await writeSeed(join(f.home, 'chapters', 'retry'), seed)
+  expect(seed.todos).toEqual([])
+  expect(seed.questions).toHaveLength(3)
+  await writeSeed(join(f.home, 'chapters', 'without-todos'), seed)
   await f.close()
-  await requestChapter(f.home, 'retry')
-  const resolve = f.host.doc.bind(f.host)
-  f.host.doc = (kind) => (kind === 'todos' ? undefined : resolve(kind))
-  await expect(f.open()).rejects.toThrow('Chapter seed needs document todos')
-  expect(
-    (await f.harness.snapshot(SeedState, ROOT_CONVERSATION_ID, context))?.applied,
-  ).toBeUndefined()
-  expect(
-    (await f.harness.snapshot(resolve('lineage.memory')!, ROOT_CONVERSATION_ID, context))
-      ?.memories ?? {},
-  ).toEqual({})
-  const ultimate = (await f.harness.snapshot(Standing, ROOT_CONVERSATION_ID, context))!.ultimate
-  expect(
-    await f.harness.commit(
-      (tx) => tx.submissionByRequest(ultimate, 'dream.chapter:retry'),
-      context,
-    ),
-  ).toBeUndefined()
-  f.host.doc = resolve
-  await applySeed(f.host)
-  expect(
-    (await f.harness.snapshot(resolve('lineage.memory')!, ROOT_CONVERSATION_ID, context))!.memories,
-  ).toEqual(seed.memories)
+  await prepareChapterRequest(f.home, 'without-todos')()
+  await f.open()
+  const memory = f.host.doc('lineage.memory')!
+  expect((await f.harness.snapshot(memory, ROOT_CONVERSATION_ID, context))!.memories).toEqual(
+    seed.memories,
+  )
   expect(
     (await f.harness.snapshot(SeedState, ROOT_CONVERSATION_ID, context))!.applied,
   ).toBeGreaterThan(0)
-  expect(
-    await f.harness.commit(
-      (tx) => tx.submissionByRequest(ultimate, 'dream.chapter:retry'),
-      context,
-    ),
-  ).toMatchObject({ type: 'input' })
+  const ultimate = (await f.harness.snapshot(Standing, ROOT_CONVERSATION_ID, context))!.ultimate
+  const conversation = (await f.harness.conversation(ultimate, context))!
+  await conversation.waitForIdle(context)
+  const view = await conversation.context(context)
+  expect(view.entries.find((entry) => entry.kind === 'dream.chapter')?.data).toMatchObject({
+    name: 'without-todos',
+  })
 })
 
 it('merges root memories by updated, maps automation options, and rejects duplicate schedule names', async () => {

@@ -1,4 +1,4 @@
-import { parseConversationId, parseEntryId } from '../../lib/ids.ts'
+import { parseConversationId, parseEntryId } from '../../lib/ids.shared.ts'
 import type { ConversationId, EntryId, Tx } from '@earendil-works/pi-durable'
 import { arr, int, lit, obj, opt, str, union } from '@earendil-works/pi-schema'
 import { strEnum } from '../../lib/schema.ts'
@@ -11,9 +11,8 @@ import {
   ROOT_CONVERSATION_ID,
 } from '@earendil-works/pi-durable'
 import { BACKGROUND_CONTEXT as context } from '@earendil-works/chord/context'
-import { actingAs } from '../../lib/acting-as.ts'
 import { implementAction } from '../../lib/actions.ts'
-import { imagesOf, latestImagesEntry } from '../../lib/entries.ts'
+import { imagesOf, latestImagesEntry } from '../../lib/entries.shared.ts'
 import type { ExtensionHost } from '../../server/extensions.ts'
 import { AutomationsApi } from '../automations/api.ts'
 import { ConversationsApi } from '../conversations/api.ts'
@@ -21,13 +20,14 @@ import { Standing } from '../subagents/api.ts'
 import { enqueueReminderSync as enqueue, reminderTask } from './reminder.ts'
 import { EndAction, GoalDoc, ImagesAction, StartAction } from './refs.ts'
 import type { Criterion, Decision, Ending, Goal } from './refs.ts'
+import { checkpointEvery } from '../../shared/checkpoint.ts'
 
 export const TRIES = 3
 const TEXT_CHARS = 2000
 
 export const Goals = defineDoc<{ next: number; goals: Goal[] }>({
   kind: GoalDoc.kind,
-  checkpointWhen: () => false,
+  checkpointWhen: checkpointEvery(100),
   version: 1,
   scope: 'conversation',
   history: 'latest',
@@ -89,7 +89,7 @@ export function noteText(goal: Goal, reminded = false) {
   return [
     `Hands-off goal ${goal.id}, granted by the user, who is away: ${goal.text}`,
     `Done means:\n${criteria}`,
-    `Work toward it without the user: decide what you would ask them yourself (a go, a decision, a UI preview approval against the criteria), record each with goal {action: 'decide'} and its reason, and keep going. ${goal.decisions.length} decided so far. Mark criteria met or failed as you check them; a criterion is blocked after ${TRIES} failed tries, so learn from each failure before the next try. Finish with goal {action: 'finish'} when every criterion is met or every open one is blocked. Only when you are truly blocked on the user, goal {action: 'pause', reason} stops the reminder that wakes you.`,
+    `Work toward it without the user: decide what you would ask them yourself (a go, a decision, a UI preview approval against the criteria) as they would, from their words and memory; record each with goal {action: 'decide'} and its reason, answer the branch "decided", and keep going. ${goal.decisions.length} decided so far. What their own UI keeps (secrets, logins) and force pushes stay theirs: put those on their to-do list and work on what you can. The goal reminder replaces a night watch, and its report card the morning message. Mark criteria met or failed as you check them; a criterion is blocked after ${TRIES} failed tries, so learn from each failure before the next try. Finish with goal {action: 'finish'} when every criterion is met or every open one is blocked. Only when you are truly blocked on the user, goal {action: 'pause', reason} stops the reminder that wakes you.`,
     ...(goal.waiting
       ? [
           `Waiting on the user since ${new Date(goal.waiting.at).toISOString()}: ${goal.waiting.reason}. The reminder is paused. Once they answer and you can go on, goal {action: 'resume'} turns it back on.`,
@@ -293,7 +293,7 @@ export default function goalExtension(host: ExtensionHost) {
     tasks: [reminderTask(host, Goals)],
     hooks: [
       hook(GenerationTask, {
-        // Pi upstream: @earendil-works/pi-durable@1.6.0 — patched transactional beforeInput hook.
+        // Pi upstream: @earendil-works/pi-durable@1.7.0 — patched transactional beforeInput hook.
         beforeInput: async (input, { tx, conversationId }) => {
           if ((await ultimateOf(tx)) !== conversationId) return undefined
           const goal = await openGoal(tx)
@@ -346,13 +346,12 @@ export default function goalExtension(host: ExtensionHost) {
           summary: opt(str()),
         }),
         async execute(args, api, ctx) {
-          const actingMain = await actingAs(host, api.conversationId, ctx)
           const result = await api.commit(async (tx) => {
-            if ((await ultimateOf(tx)) !== actingMain)
+            if ((await ultimateOf(tx)) !== api.conversationId)
               throw new Error('Only @ultimate keeps the hands-off goal.')
             const acted = await act(
               tx,
-              actingMain,
+              api.conversationId,
               {
                 ...args,
                 conversation:

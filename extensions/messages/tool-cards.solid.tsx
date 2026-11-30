@@ -12,12 +12,13 @@ import {
   useTranscript,
   type ToolCallView,
 } from '@/sdk/solid'
-import { parseConversationId } from '../../lib/ids.ts'
+import { parseConversationId } from '../../lib/ids.shared.ts'
 import { ConversationRef } from '../conversations/ui.solid.tsx'
 import { Bubble } from './bubble.solid.tsx'
-import { callerOf } from './caller.ts'
+import { callerOf } from './caller.shared.ts'
+import { ASK } from './ask.shared.ts'
 import { Answers, Body, Navigate, openMessage } from './card-parts.solid.tsx'
-import { outgoingState } from './data.ts'
+import { outgoingState } from './data.web.ts'
 import { MessagesDoc } from './refs.ts'
 import { Address } from './ui.solid.tsx'
 
@@ -48,11 +49,12 @@ export function MessageCall(props: CallProps) {
   const sender = useConversationId()
   const transcript = useTranscript()
   const caller = createMemo(() => callerOf(transcript(), props.call.id))
-  const sent = createMemo(() => /^Message (\d+) sent\.$/.exec(props.call.output))
+  const sent = createMemo(() => /^(?:Message|Asked as message) (\d+)\b/.exec(props.call.output))
   const message = createMemo(() => log()?.messages.find((m) => m.id === Number(sent()?.[1])))
   const args = () =>
     props.call.args as { to?: string; text?: string; reply?: boolean; steer?: boolean }
-  const recipient = () => message()?.to ?? (args().to === 'user' ? 'user' : undefined)
+  const recipient = () =>
+    message()?.to ?? (props.call.name === ASK || args().to === 'user' ? 'user' : undefined)
   const toUser = () => recipient() === 'user'
   const running = () => props.call.status !== 'done'
   const writing = () => running() && !message() && !args().text
@@ -151,7 +153,7 @@ export function MessageCall(props: CallProps) {
 export function BranchCall(props: CallProps) {
   const log = useDocOf(() => ROOT, MessagesDoc)
   const started = createMemo(() =>
-    /^Branch #(\d+) started; message (\d+) sent\.$/.exec(props.call.output),
+    /^Branch #(\d+)(?: · .*)? started; message (\d+) sent\.$/.exec(props.call.output),
   )
   const id = () => (started() ? parseConversationId(Number(started()?.[1])) : undefined)
   const message = createMemo(() => log()?.messages.find((m) => m.id === Number(started()?.[2])))

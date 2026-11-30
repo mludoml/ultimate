@@ -6,8 +6,8 @@ import type { FauxResponseFactory } from '@earendil-works/pi-ai/providers/faux'
 import { LiveDoc, ROOT_CONVERSATION_ID } from '@earendil-works/pi-durable'
 import type { ConversationId } from '@earendil-works/pi-durable'
 import type { JsonValue } from '@earendil-works/chord/json'
-import { doneText, fireText, trimLog } from '../types.ts'
-import type { Automation } from '../types.ts'
+import { doneText, fireText, trimLog } from '../types.shared.ts'
+import type { Automation } from '../types.shared.ts'
 import { Automations } from '../server.ts'
 import { context } from '../../../server/harness.ts'
 import { UiState } from '../../../shared/ui-state.ts'
@@ -261,7 +261,7 @@ it('lets a project extension read, pause and resume an automation through the se
   expect(server.extensions.catalogue().apis.find((api) => api.name === 'automations')).toEqual({
     name: 'automations',
     provider: 'automations',
-    needs: ['goal'],
+    needs: ['goal', 'update'],
     wants: ['prs'],
   })
 })

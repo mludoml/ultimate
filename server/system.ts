@@ -1,3 +1,4 @@
+import { watch } from 'node:fs'
 import { stat } from 'node:fs/promises'
 import {
   arch,
@@ -10,19 +11,20 @@ import {
   totalmem,
   userInfo,
 } from 'node:os'
-import { relative, basename, join } from 'node:path'
+import { relative, join } from 'node:path'
 import { projectSkills } from './skills.ts'
-import { projectSetup, projectSettings } from '../lib/project-setup.ts'
+import { projectName, projectSetup, projectSettings } from '../lib/project-setup.ts'
 import { loadProjectContextFiles } from '@earendil-works/pi-coding-agent'
 import type { ExtensionInfo, SystemInfo } from '../shared/protocol.ts'
 import type { Watch } from './extensions.ts'
 import type { PreparedHost } from './harness.ts'
 import { watchRoots } from './watch-roots.ts'
 import { exec as run } from '../lib/exec.ts'
-import { deadline } from '../lib/timers.ts'
+import { deadline } from '../lib/timers.shared.ts'
 import { corePath } from '../lib/layers.ts'
-import { rebuiltOnOpen } from '../lib/errors.ts'
-import type { Cancel } from '../lib/timers.ts'
+import { meansNone, rebuiltOnOpen } from '../lib/errors.shared.ts'
+import { closeOnWatchError } from '../lib/watch.ts'
+import type { Cancel } from '../lib/timers.shared.ts'
 
 export function skillInfo({
   skills,
@@ -105,7 +107,7 @@ export async function createSystem(
       build: host.build(),
       project: {
         root: host.projectRoot,
-        name: basename(host.projectRoot),
+        name: projectName(host.projectRoot, settings),
         ...(await projectSetup(host.projectRoot, host.userHome)),
         settings,
         ...(settingsError ? { settingsError } : {}),
@@ -166,6 +168,10 @@ export async function createSystem(
   const schedule = (_event?: string, path?: string | null) => {
     if (path === secrets) {
       rebuiltOnOpen('open reads secrets again', changed())
+      rebuiltOnOpen(
+        'open checks provider auth again',
+        host.modelRuntime.refresh({ allowNetwork: false }),
+      )
       return
     }
     if (path && corePath(relative(host.ultimateRoot, path))) {
@@ -199,6 +205,17 @@ export async function createSystem(
       watcher.off('all', schedule)
     }
   })
+  const gitDir = await run('git', ['rev-parse', '--absolute-git-dir'], {
+    cwd: host.ultimateRoot,
+  }).then(({ stdout }) => stdout.trim(), meansNone)
+  const headMoves = gitDir
+    ? closeOnWatchError(
+        watch(gitDir, (_event, name) => {
+          if (name?.startsWith('HEAD')) schedule()
+        }),
+        gitDir,
+      )
+    : undefined
   await refresh(true)
   return {
     current: () => value,
@@ -207,6 +224,7 @@ export async function createSystem(
       closed = true
       cancelRefresh?.()
       unwatch()
+      headMoves?.close()
       await chain
     },
   }

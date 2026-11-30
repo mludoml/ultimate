@@ -1,7 +1,7 @@
 import type { ConversationId } from '@earendil-works/pi-durable'
 import { randomUUID } from 'node:crypto'
 import { readFile, rm } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
+import { homedir, tmpdir } from 'node:os'
 import { basename, dirname, join } from 'node:path'
 import type { Context } from '@earendil-works/chord/context'
 import { BACKGROUND_CONTEXT, withCancel } from '@earendil-works/chord/context'
@@ -13,6 +13,7 @@ import {
   LiveDoc,
   ROOT_CONVERSATION_ID,
   type ToolExecutionApi,
+  type Tx,
   type ToolExecutionResult,
   type ToolPark,
   type ToolRegistration,
@@ -25,17 +26,24 @@ import {
   createReadTool,
   createWriteTool,
 } from '@earendil-works/pi-durable/tools'
-import { formatDuration } from '../../lib/format.ts'
+import { formatDuration } from '../../lib/format.shared.ts'
 import { git } from '../../lib/git.ts'
 import type { ExtensionHost } from '../../server/extensions.ts'
 import { implementAction } from '../../lib/actions.ts'
 import { watchSteer } from '../../lib/steer.ts'
-import { BackgroundStarted, CancelAction, CancelledDoc, Committed } from './refs.ts'
+import {
+  BackgroundEndedEntry,
+  BackgroundStarted,
+  CancelAction,
+  CancelledDoc,
+  Committed,
+} from './refs.ts'
 import { Concluded, ConversationsApi } from '../conversations/api.ts'
 import { defineEffect } from '../../lib/effect.ts'
 import {
   BackgroundGroups,
   dropHostNodeEnv,
+  logTail,
   recordStarted,
   startBackground,
   type Started,
@@ -43,6 +51,43 @@ import {
   sweepEarlierProcesses,
   takeStarted,
 } from './background.ts'
+import { checkpointEvery } from '../../shared/checkpoint.ts'
+import { inProcess } from '../../lib/errors.shared.ts'
+import { getOrThrow } from '@earendil-works/pi-durable/env'
+import { bashRefusal, readRefusal } from './refusals.ts'
+
+const homesOf = (userHome: string) => [...new Set([userHome, homedir()])]
+
+function refusingSecretReads(read: ReturnType<typeof createReadTool>, userHome: string) {
+  return defineTool({
+    ...read,
+    async execute(args, api, context) {
+      if (!api.env) throw new Error('No execution environment is configured')
+      const opened = getOrThrow(await api.env.absolutePath(args.path.replace(/^@/, ''), context))
+      const refused = readRefusal(opened, homesOf(userHome))
+      if (refused) throw new Error(refused)
+      return read.execute(args, api, context)
+    },
+  })
+}
+
+function withRetryAdvice(edit: ReturnType<typeof createEditTool>) {
+  return defineTool({
+    ...edit,
+    async execute(args, api, context) {
+      try {
+        return await edit.execute(args, api, context)
+      } catch (error) {
+        if (error instanceof Error && error.message.startsWith('Could not find'))
+          throw new Error(
+            `${error.message} Read that region of the file again and copy oldText from it before retrying.`,
+            { cause: error },
+          )
+        throw error
+      }
+    },
+  })
+}
 
 function defaultBashTimeout() {
   const seconds = Number(process.env.ULTIMATE_BASH_TIMEOUT ?? 600)
@@ -97,7 +142,7 @@ export function changes(command: string) {
 
 const DurableCancellations = defineDoc<{ calls: Record<string, number> }>({
   kind: CancelledDoc.kind,
-  checkpointWhen: () => false,
+  checkpointWhen: checkpointEvery(100),
   version: 1,
   scope: 'conversation',
   history: 'latest',
@@ -247,8 +292,44 @@ async function madeCommits(path: string, conversation: ConversationId) {
 }
 
 export default function codingTools(
-  host: Pick<ExtensionHost, 'emit' | 'home' | 'images' | 'need' | 'notice' | 'onOpen' | 'react'>,
+  host: Pick<
+    ExtensionHost,
+    'emit' | 'harness' | 'home' | 'userHome' | 'images' | 'need' | 'notice' | 'onOpen' | 'react'
+  >,
 ) {
+  const concludedWithOwners = async (tx: Tx, conversation: ConversationId) => {
+    const ended = await host.need(ConversationsApi).concludedIn(tx)
+    for (let id: ConversationId | undefined = conversation; id !== undefined;) {
+      if (ended.has(id)) return true
+      id = (await tx.conversation(id))?.owner?.conversationId
+    }
+    return false
+  }
+  const reportEnded = async (
+    conversation: ConversationId,
+    { name, command, pgid, log }: { name: string; command: string; pgid: number; log: string },
+    { exitCode, signal }: { exitCode: number | null; signal: string | null },
+  ) => {
+    const tail = await logTail(log)
+    const how = signal ? `was ended by ${signal}` : `exited with code ${exitCode}`
+    const content = `Background process group ${pgid} ${how}: ${command}\nLog: ${log}\n${tail ? `Last lines:\n${tail}` : '(no output)'}`
+    const harness = host.harness()
+    const handle = await harness.conversation(conversation, BACKGROUND_CONTEXT)
+    if (!handle) return
+    await harness.commit(async (tx) => {
+      if (await concludedWithOwners(tx, conversation)) return
+      await handle.admit(tx, {
+        type: 'input',
+        requestId: `background-ended:${name}`,
+        whenBusy: 'steer',
+        entry: {
+          kind: BackgroundEndedEntry.kind,
+          data: { command, pgid, exitCode, signal, log, tail },
+        },
+        content,
+      })
+    }, BACKGROUND_CONTEXT)
+  }
   host.onOpen(() =>
     sweepEarlierProcesses(host.home).catch((error: unknown) =>
       host.notice(`Stopping background processes an earlier Ultimate left: ${String(error)}`),
@@ -300,7 +381,7 @@ export default function codingTools(
     background: opt(
       bool({
         description:
-          'For servers and other long-running processes: start the command in its own process group and return at once with the group id, a log file of its output and the command that stops it. Do not add & yourself. Ultimate stops it when this conversation concludes or Ultimate restarts.',
+          'For servers, test runs and other long-running processes: start the command in its own process group and return at once with the group id, a log file of its output and the command that stops it. Do not add & yourself. When it ends, its exit code and the last lines of its log arrive as a new input that wakes you: do not poll or sleep on the log to wait for it. Ultimate stops it when this conversation concludes or Ultimate restarts.',
       }),
     ),
   })
@@ -308,23 +389,24 @@ export default function codingTools(
     ...shell,
     parameters,
     async execute({ interruptible, background, ...args }, api, context) {
+      const refused = bashRefusal(
+        args.command,
+        { interruptible, background },
+        homesOf(host.userHome),
+      )
+      if (refused) throw new Error(refused)
       if (background) {
         if (!api.env) throw new Error('No execution environment is configured')
-        const { pgid, log, started, stop } = await startBackground(
+        const { pgid, log, started, stop, exited } = await startBackground(
           host,
           api.conversationId,
           api.env.cwd,
           args.command,
           context.abortSignal,
         )
-        const conversations = host.need(ConversationsApi)
         const concluded = await api
           .commit(async (tx) => {
-            const ended = await conversations.concludedIn(tx)
-            for (let id: ConversationId | undefined = api.conversationId; id !== undefined;) {
-              if (ended.has(id)) return true
-              id = (await tx.conversation(id))?.owner?.conversationId
-            }
+            if (await concludedWithOwners(tx, api.conversationId)) return true
             await host.emit(tx, BackgroundStarted, started)
             return false
           }, context)
@@ -336,7 +418,21 @@ export default function codingTools(
           await stop()
           throw new Error('This conversation is concluded; its background processes are stopped')
         }
-        const output = `Started in the background as process group ${pgid}.\nOutput: ${log}\nStop it with: kill -- -${pgid}`
+        inProcess(
+          'a restart stops the group itself, so no exit outlives the process to report',
+          exited
+            .then((outcome) =>
+              reportEnded(
+                api.conversationId,
+                { name: started.name, command: args.command, pgid, log },
+                outcome,
+              ),
+            )
+            .catch((error: unknown) =>
+              host.notice(`Reporting the end of background group ${pgid}: ${String(error)}`),
+            ),
+        )
+        const output = `Started in the background as process group ${pgid}.\nOutput: ${log}\nStop it with: kill -- -${pgid}\nDo not poll it: end your turn, its exit wakes you.`
         return {
           output: [{ type: 'text', text: output }],
           structuredOutput: { output, truncated: false, exitCode: 0 },
@@ -372,9 +468,9 @@ export default function codingTools(
     name: 'coding-tools',
     tasks: [StopBackground],
     tools: [
-      createReadTool({ images: host.images }),
-      createWriteTool(),
-      createEditTool(),
+      refusingSecretReads(createReadTool({ images: host.images }), host.userHome),
+      { ...createWriteTool(), callers: ['model'] },
+      { ...withRetryAdvice(createEditTool()), callers: ['model'] },
       tracedBashTool,
     ] as ToolRegistration[],
     wraps: [

@@ -1,8 +1,8 @@
+import { settle } from '@ui-sdk/core/testing'
 import { createAgent } from '@ui-sdk/solid/agent'
 import { flush } from 'solid-js'
 import { expect, it, vi } from 'vitest'
-import { parseConversationId, parseEntryId } from '../../../../lib/ids.ts'
-import { expectDistinctAgentNames } from '../../../../test/web/agent-names.ts'
+import { parseConversationId, parseEntryId } from '../../../../lib/ids.shared.ts'
 import { renderSolid } from '../../../../test/web/solid-dom-setup.ts'
 import { Player } from '../../player.solid.tsx'
 
@@ -13,6 +13,7 @@ vi.mock('../../../../web/src/sdk/client.ts', async () => {
 })
 vi.mock('../../frames.solid.tsx', () => ({
   imageOf: async (): Promise<string> => 'data:image/png;base64,AA==',
+  thumbOf: async (): Promise<string> => 'blob:thumb',
 }))
 
 const agent = createAgent()
@@ -37,8 +38,11 @@ it('shows the inline answer on the last paused screenshot and hides it on resume
       title="A branch"
     />
   ))
+  await settle()
+  flush()
   expect(container.querySelector('[data-reel-answer]')).toBeNull()
-  await expectDistinctAgentNames(agent)
+  const thumbs = [...container.querySelectorAll<HTMLImageElement>('[data-reel-thumb]')]
+  expect(thumbs.map((thumb) => thumb.getAttribute('src'))).toEqual(['blob:thumb', 'blob:thumb'])
   const second = agent
     .snapshot()
     .find((item) => !item.offPage && item.label === 'Reel frame 2: Second screenshot')

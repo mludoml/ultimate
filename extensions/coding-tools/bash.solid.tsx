@@ -1,4 +1,4 @@
-// Pi upstream: @earendil-works/pi-durable@1.6.0 src/tools/bash.ts — internal bash exit_code diagnostic message drives exitOf. Drop when Pi exports structured bash outcomes.
+// Pi upstream: @earendil-works/pi-durable@1.7.0 src/tools/bash.ts — internal bash exit_code diagnostic message drives exitOf. Drop when Pi exports structured bash outcomes.
 import { X } from '@lucide/solid'
 import { createMemo, createSignal, For, Show } from 'solid-js'
 import { AnsiOutput } from '@/components/ai/ansi-output.solid.tsx'
@@ -18,8 +18,8 @@ import {
   type SolidToolProps,
   type ToolCallView,
 } from '@/sdk/solid'
-import { formatBashCommand } from './bash-command.ts'
-import type { BashStep } from './bash-command.ts'
+import { formatBashCommand } from './bash-command.web.ts'
+import type { BashStep } from './bash-command.web.ts'
 import { CodeBlock } from './code.solid.tsx'
 import { Caret, text, useFollow, usePath } from './display.solid.tsx'
 import { CancelAction } from './refs.ts'
@@ -148,11 +148,10 @@ export function Bash(props: SolidToolProps) {
   })
   const output = () => props.call.output
   const running = () => props.call.status === 'running'
-  const [toggled, setToggled] = createSignal<boolean>()
-  const open = () => toggled() ?? (running() || props.call.status === 'error')
+  const [open, setOpen] = createSignal(false)
   const scroller = useFollow(() => running() && open(), output)
   return (
-    <Tool onOpenChange={setToggled} open={open()}>
+    <Tool bind={[open, setOpen]}>
       <ToolHeader
         aria-label={`Bash call ${props.call.id}: ${firstLine()}`}
         meta={

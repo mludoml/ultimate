@@ -66,7 +66,7 @@ it('falls back to the cheapest model when no known-good one is available', () =>
   expect(fallbackModel([])).toBeUndefined()
 })
 
-async function checkHost(options: { logins: string[]; oauth?: string[] }) {
+async function checkHost(options: { logins: string[]; oauth?: string[]; openaiBaseUrl?: string }) {
   const userHome = await temp('ultimate-setup-check-')
   const projectRoot = join(userHome, 'project')
   await mkdir(join(userHome, '.ultimate/agents'), { recursive: true })
@@ -89,6 +89,8 @@ async function checkHost(options: { logins: string[]; oauth?: string[] }) {
         configured: options.logins.includes(provider),
       }),
       isUsingOAuth: (provider: string) => options.oauth?.includes(provider) ?? false,
+      getProvider: () => ({ baseUrl: options.openaiBaseUrl ?? 'https://api.openai.com/v1' }),
+      getAllModels: () => [],
     },
     projectSettings: async () => ({ lander: { checks: ['pnpm check'] } }),
     projectSetup: async () => ({ config: false, decision: null as boolean | null }),
@@ -115,6 +117,7 @@ async function checkHost(options: { logins: string[]; oauth?: string[] }) {
     }),
     want: () => undefined,
     harness: () => ({ snapshot: async () => undefined }),
+    resource: <T>(_key: string, create: () => T) => create(),
   } as unknown as Parameters<typeof check>[0]
 }
 
@@ -170,9 +173,9 @@ it("lets a provider's configured auth stand in for the secret that names it", as
   })
 })
 
-it("lets an openai API key stand in for voice's OPENAI_API_KEY, but not an OAuth login", async () => {
-  const voice = {
-    name: 'voice',
+it("lets an openai API key stand in for dictation's OPENAI_API_KEY, but not an OAuth login", async () => {
+  const dictation = {
+    name: 'dictation',
     enabled: true,
     layer: 'user',
     server: {
@@ -186,19 +189,22 @@ it("lets an openai API key stand in for voice's OPENAI_API_KEY, but not an OAuth
   const secrets = async (options: Parameters<typeof checkHost>[0], stored?: string) => {
     const host = await checkHost(options)
     if (stored) await writeSecret(host.userHome, 'OPENAI_API_KEY', stored)
-    const issues = await check({ ...host, extensions: () => [voice] as never })
+    const issues = await check({ ...host, extensions: () => [dictation] as never })
     return issues.find((issue) => issue.area === 'Secrets')?.status
   }
   expect(await secrets({ logins: [] }, 'sk-stored')).toBe('ok')
   expect(await secrets({ logins: ['openai'] })).toBe('ok')
   expect(await secrets({ logins: ['openai'], oauth: ['openai'] })).toBe('warn')
   expect(await secrets({ logins: [] })).toBe('warn')
+  expect(await secrets({ logins: ['openai'], openaiBaseUrl: 'https://llm.example.com/v1' })).toBe(
+    'warn',
+  )
 })
 
 it('warns only about the login on a fresh install, and offers default-on secrets as optional', async () => {
   const host = await checkHost({ logins: [] })
-  const voice = {
-    name: 'voice',
+  const dictation = {
+    name: 'dictation',
     enabled: true,
     layer: 'default',
     server: {
@@ -209,18 +215,18 @@ it('warns only about the login on a fresh install, and offers default-on secrets
       secrets: [{ name: 'OPENAI_API_KEY', description: '' }],
     },
   }
-  const issues = await check({ ...host, extensions: () => [voice] as never })
+  const issues = await check({ ...host, extensions: () => [dictation] as never })
   expect(issues.filter((issue) => issue.status === 'warn').map((issue) => issue.area)).toEqual([
     'Login',
   ])
   expect(issues.find((issue) => issue.area === 'Secrets')).toMatchObject({
     status: 'info',
-    summary: 'optional: OPENAI_API_KEY for voice',
+    summary: 'optional: OPENAI_API_KEY for dictation',
   })
   // The user turned it on: its missing key is a real problem again.
   const chosen = await check({
     ...host,
-    extensions: () => [{ ...voice, layer: 'user' }] as never,
+    extensions: () => [{ ...dictation, layer: 'user' }] as never,
   })
   expect(chosen.find((issue) => issue.area === 'Secrets')?.status).toBe('warn')
 })
@@ -335,7 +341,7 @@ it('warns while the project setup is undecided, without judging the settings it 
     expect.objectContaining({
       area: 'Project setup',
       status: 'warn',
-      fix: { label: 'Decide', command: 'onboarding.extensions' },
+      fix: { label: 'Decide', command: 'manager.open' },
     }),
   ])
   expect(await areas(true)).toEqual([

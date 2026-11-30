@@ -1,9 +1,9 @@
-import { parseConversationId } from '../../../lib/ids.ts'
+import { parseConversationId } from '../../../lib/ids.shared.ts'
 import type { ConversationId } from '@earendil-works/pi-durable'
 import { ActionError, actionMessage, createApi } from './api.ts'
 import { createReads } from './reads.ts'
 import { errorMessage } from './format.ts'
-import { deadline } from '../../../lib/timers.ts'
+import { deadline } from '../../../lib/timers.shared.ts'
 import { linkedConversation } from './link.ts'
 import { HOME, createRegistry } from './registry.ts'
 import { createStore } from './store.ts'
@@ -75,6 +75,25 @@ export const bundle = document.querySelector<HTMLMetaElement>('meta[name=ultimat
 
 const reloadNoticeMs = 600
 let switching = false
+let reloadHolds = 0
+let reloadWaits = false
+
+function reloadUnlessHeld() {
+  if (reloadHolds) reloadWaits = true
+  else location.reload()
+}
+
+/** Keeps the page from switching to a new bundle until the returned release runs (a recording in progress). */
+export function holdReload() {
+  reloadHolds++
+  let released = false
+  return () => {
+    if (released) return
+    released = true
+    reloadHolds--
+    if (!reloadHolds && reloadWaits) location.reload()
+  }
+}
 
 const switchKey = 'ultimate.web-switch'
 export const switched = ((): { at: number; changed: string[] } | undefined => {
@@ -99,18 +118,17 @@ function resetRevisionsBeforeUiSnapshot(process: string | undefined, shared: unk
 }
 
 store.subscribe(() => {
-  const { shared, ui, system } = store.getState()
+  const { shared, ui, system, viewer } = store.getState()
+  uiState.view(viewer)
   if (system && !registry.getReady().ready) registry.receiveSystem()
 
-  if (system?.web.id && bundle && system.web.id !== bundle) {
-    if (switching) return
+  if (!switching && system?.web.id && bundle && system.web.id !== bundle) {
     switching = true
     sessionStorage.setItem(
       switchKey,
       JSON.stringify({ at: Date.now(), changed: system.web.changed }),
     )
-    deadline(reloadNoticeMs, () => location.reload())
-    return
+    deadline(reloadNoticeMs, reloadUnlessHeld)
   }
 
   const process = system && `${system.process.pid}:${system.process.generation}`
@@ -145,7 +163,7 @@ store.subscribe(() => {
 
   document
     .querySelector('meta[name=theme-color]')
-    ?.setAttribute('content', ui.theme === 'dark' ? '#111112' : '#f9fafb')
+    ?.setAttribute('content', ui.theme === 'dark' ? '#0e0e10' : '#f2f3f5')
 })
 
 const compactFailures = new Set<string>()

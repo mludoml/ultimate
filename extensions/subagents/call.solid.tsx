@@ -26,7 +26,7 @@ import {
   useDocOf,
   type SolidToolProps,
 } from '@/sdk/solid'
-import { parseConversationId } from '../../lib/ids.ts'
+import { parseConversationId } from '../../lib/ids.shared.ts'
 import { ConversationTaskChip } from '../conversations/ui.solid.tsx'
 import { WorkspacesDoc } from '../workspaces/refs.ts'
 import type { LandResult } from '../workspaces/types.ts'
@@ -112,7 +112,7 @@ export function SubagentCall(props: SolidToolProps) {
   const working = () => summary()?.busy && (background() || yielded() || !finished())
 
   return (
-    <Tool defaultOpen={!finished() || call().status === 'error'}>
+    <Tool>
       <div class="flex items-center">
         <ToolHeader
           aria-label={`Subagent ${action()} call ${call().id.slice(-8)}`}

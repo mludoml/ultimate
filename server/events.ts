@@ -1,11 +1,22 @@
-import { parseEntryId, offsetEntryId } from '../lib/ids.ts'
-import type { EntryId, ConversationId, EntryRecord, Harness, Tx } from '@earendil-works/pi-durable'
+import { parseEntryId, offsetEntryId } from '../lib/ids.shared.ts'
+import type {
+  ConversationId,
+  Cursor,
+  EntryId,
+  EntryRecord,
+  Harness,
+  Storage,
+  Tx,
+} from '@earendil-works/pi-durable'
 import type { JsonValue } from '@earendil-works/chord/json'
 import { BACKGROUND_CONTEXT as context } from '@earendil-works/chord/context'
 import { isDeepStrictEqual } from 'node:util'
 import { defineDoc, ROOT_CONVERSATION_ID } from '@earendil-works/pi-durable'
 import { onCommit } from '../lib/commits.ts'
-import { inProcess } from '../lib/errors.ts'
+import { inProcess } from '../lib/errors.shared.ts'
+import { retryAfter } from '../lib/timers.shared.ts'
+import type { Cancel } from '../lib/timers.shared.ts'
+import { sharedUiKey } from '../shared/protocol.ts'
 import { EVENT_FEED, EVENT_FEED_SIZE, NoticeEvent } from '../shared/events.ts'
 import type {
   ChangedEvent,
@@ -18,13 +29,13 @@ import type {
 import { Metadata } from './metadata.ts'
 import { traceContext } from './trace.ts'
 import type { CallTrace } from './trace.ts'
+import { checkpointEvery } from '../shared/checkpoint.ts'
 
-export const EventLog = defineDoc<{
-  conversation?: ConversationId
-  cursors: Record<string, EntryId>
-}>({
+type EventIndex = { conversation?: ConversationId; cursors: Record<string, EntryId> }
+
+export const EventLog = defineDoc<EventIndex>({
   kind: 'ultimate.events',
-  checkpointWhen: () => false,
+  checkpointWhen: checkpointEvery(100),
   version: 1,
   scope: 'conversation',
   history: 'latest',
@@ -34,7 +45,7 @@ export const EventLog = defineDoc<{
 
 export const EventFeed = defineDoc<{ events: EventRecord[] }>({
   kind: EVENT_FEED,
-  checkpointWhen: () => false,
+  checkpointWhen: checkpointEvery(100),
   version: 1,
   scope: 'conversation',
   history: 'latest',
@@ -59,7 +70,7 @@ export interface ReactorStatus {
 }
 
 export interface ReactOptions {
-  from?: 'start' | 'now'
+  from?: 'start' | 'now' | { cursorOf: string }
 }
 
 export interface EventHost {
@@ -122,7 +133,11 @@ export function uiChange(
   change: { key: string; value?: JsonValue; previous?: JsonValue; conversation?: ConversationId },
 ): EventData<typeof ChangedEvent> | undefined {
   const { key, value, previous, conversation } = change
-  if (key.startsWith('shell.') || by.source === 'app' || isDeepStrictEqual(value, previous))
+  if (
+    sharedUiKey(key).startsWith('shell.') ||
+    by.source === 'app' ||
+    isDeepStrictEqual(value, previous)
+  )
     return undefined
   return {
     key,
@@ -152,18 +167,45 @@ export async function emit<D extends JsonValue>(tx: Tx, event: EventToken<D>, da
   return emitted
 }
 
+type StatusReader = {
+  index: () => Promise<EventIndex | undefined>
+  scanEntries: Storage['scanEntries']
+}
+
+export function eventStatusReader(
+  storage: Pick<Storage, 'findDocument' | 'document' | 'scanEntries'>,
+): StatusReader {
+  return {
+    index: async () => {
+      const doc = await storage.findDocument(
+        {
+          kind: EventLog.definition.kind,
+          scope: { kind: 'conversation', conversationId: ROOT_CONVERSATION_ID },
+        },
+        'current',
+        context,
+      )
+      if (!doc) return undefined
+      const stored = await storage.document(doc.id, 'current', context)
+      return stored?.value as EventIndex | undefined
+    },
+    scanEntries: storage.scanEntries.bind(storage),
+  }
+}
+
 async function scan(
-  tx: Tx,
-  log: ConversationId,
+  entries: Storage['scanEntries'],
+  conversationId: ConversationId,
   after: EntryId,
   visit: (entry: EntryRecord) => boolean,
 ) {
-  let cursor: Parameters<Tx['scanEntries']>[2]
+  let cursor: Cursor | undefined
   do {
-    const page = await tx.scanEntries(
-      { conversationId: log, minEntryId: offsetEntryId(after, 1), order: 'ascending' },
+    const page = await entries(
+      { conversationId, minEntryId: offsetEntryId(after, 1), order: 'ascending' },
       256,
       cursor,
+      context,
     )
     for (const entry of page.items) if (visit(entry)) return
     cursor = page.next
@@ -172,23 +214,32 @@ async function scan(
 
 export function eventLog(
   harness: () => Harness,
+  readStatus: () => StatusReader,
   trace: CallTrace['run'],
   keepEmittingCallForFutureReactors: CallTrace['keep'] = () => {},
 ) {
-  type Active = { kinds: Set<string>; handler: Reactor<JsonValue>; from: 'start' | 'now' }
+  type Active = { kinds: Set<string>; handler: Reactor<JsonValue> }
+  const initialRetryDelay = 1_000
   const reactors = new Map<
     string,
     {
       active?: Active
       kinds: Set<string>
       chain: Promise<void>
+      queued: boolean
+      cancelRetry?: Cancel
+      retryDelay: number
       failure?: ReactorStatus['failure']
     }
   >()
 
   function drain(name: string) {
     const state = reactors.get(name)!
+    if (state.queued || state.cancelRetry) return
+    state.queued = true
     state.chain = state.chain.then(async () => {
+      state.queued = false
+      if (state.cancelRetry) return
       for (;;) {
         const active = state.active
         if (!active) return
@@ -196,19 +247,12 @@ export function eventLog(
         try {
           const handled = await harness().commit(async function handleEventAtomically(tx) {
             const index = await tx.doc(EventLog, ROOT_CONVERSATION_ID)
-            if (index.cursors[name] === undefined && active.from === 'now') {
-              const newest =
-                index.conversation === undefined
-                  ? undefined
-                  : (await tx.scanEntries({ conversationId: index.conversation }, 1)).items[0]
-              index.cursors[name] = newest?.id ?? parseEntryId(0)
-              return false
-            }
-            if (index.conversation === undefined) return false
+            const conversationId = index.conversation
+            if (conversationId === undefined) return false
             const after = index.cursors[name] ?? parseEntryId(0)
             let pending: EntryRecord | undefined
             let last = after
-            await scan(tx, index.conversation, after, (entry) => {
+            await scan(tx.scanEntries.bind(tx), conversationId, after, (entry) => {
               last = entry.id
               if (active.kinds.has(entry.kind)) pending = entry
               return pending !== undefined
@@ -233,12 +277,25 @@ export function eventLog(
             return pending !== undefined
           }, context)
           state.failure = undefined
+          state.retryDelay = initialRetryDelay
           if (!handled) return
         } catch (error) {
+          console.error(`Reactor ${name} failed at entry`, attemptedUncommittedEventId, error)
           state.failure = {
             error: String(error),
             at: new Date().toISOString(),
             entryId: attemptedUncommittedEventId,
+          }
+          if (state.active === active) {
+            state.cancelRetry = retryAfter(
+              state.retryDelay,
+              () => {
+                state.cancelRetry = undefined
+                drain(name)
+              },
+              { unref: true },
+            )
+            state.retryDelay = Math.min(state.retryDelay * 2, 30_000)
           }
           return
         }
@@ -273,20 +330,42 @@ export function eventLog(
       const active: Active = {
         kinds: new Set(events.map((event) => event.kind)),
         handler: handler as Reactor<JsonValue>,
-        from: options.from ?? 'start',
       }
-      if (!reactors.has(name)) reactors.set(name, { kinds: active.kinds, chain: Promise.resolve() })
+      if (!reactors.has(name))
+        reactors.set(name, {
+          kinds: active.kinds,
+          chain: Promise.resolve(),
+          queued: false,
+          retryDelay: initialRetryDelay,
+        })
       const state = reactors.get(name)!
       let unsubscribe: (() => void) | undefined
       const stop = () => {
         unsubscribe?.()
         unsubscribe = undefined
-        if (state.active === active) state.active = undefined
+        if (state.active === active) {
+          state.active = undefined
+          state.cancelRetry?.()
+          state.cancelRetry = undefined
+          state.retryDelay = initialRetryDelay
+        }
         return state.chain
       }
       return {
         start: async () => {
           await stop()
+          const from = options.from
+          if (from && from !== 'start')
+            await harness().commit(async (tx) => {
+              const index = await tx.doc(EventLog, ROOT_CONVERSATION_ID)
+              if (index.cursors[name] !== undefined) return
+              const handedOver = from === 'now' ? undefined : index.cursors[from.cursorOf]
+              const newest =
+                handedOver !== undefined || index.conversation === undefined
+                  ? undefined
+                  : (await tx.scanEntries({ conversationId: index.conversation }, 1)).items[0]
+              index.cursors[name] = handedOver ?? newest?.id ?? parseEntryId(0)
+            }, context)
           state.active = active
           state.kinds = active.kinds
           unsubscribe = onCommit(harness(), (publication) => {
@@ -347,27 +426,26 @@ export function eventLog(
   }
 
   async function statuses(): Promise<ReactorStatus[]> {
-    const index = await harness().snapshot(EventLog, ROOT_CONVERSATION_ID, context)
-    return harness().commit(async (tx) => {
-      const list: ReactorStatus[] = []
-      for (const [name, state] of reactors) {
-        const cursor = index?.cursors[name] ?? parseEntryId(0)
-        let lag = 0
-        if (index?.conversation !== undefined)
-          await scan(tx, index.conversation, cursor, (entry) => {
-            if (state.kinds.has(entry.kind)) lag++
-            return false
-          })
-        list.push({
-          name,
-          events: [...state.kinds].map((kind) => kind.slice('event.'.length)),
-          cursor,
-          lag,
-          running: state.active !== undefined,
-          ...(state.failure ? { failure: state.failure } : {}),
+    const { index, scanEntries } = readStatus()
+    const current = await index()
+    const list: ReactorStatus[] = []
+    for (const [name, state] of reactors) {
+      const cursor = current?.cursors[name] ?? parseEntryId(0)
+      let lag = 0
+      if (current?.conversation !== undefined)
+        await scan(scanEntries, current.conversation, cursor, (entry) => {
+          if (state.kinds.has(entry.kind)) lag++
+          return false
         })
-      }
-      return list
-    }, context)
+      list.push({
+        name,
+        events: [...state.kinds].map((kind) => kind.slice('event.'.length)),
+        cursor,
+        lag,
+        running: state.active !== undefined,
+        ...(state.failure ? { failure: state.failure } : {}),
+      })
+    }
+    return list
   }
 }

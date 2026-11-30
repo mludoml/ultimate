@@ -1,4 +1,5 @@
 import type { JudgeService } from '../messages/api.ts'
+import type { JsonValue } from '@earendil-works/chord/json'
 import type { ClassifyQuestion, ClassifyService } from './api.ts'
 
 const reportQuestion = {
@@ -19,21 +20,25 @@ function shortCause(error: unknown, signal: AbortSignal) {
 }
 
 export function judge(classify: ClassifyService): JudgeService {
+  const probability = async (
+    state: JsonValue,
+    question: ClassifyQuestion,
+    choice: string,
+    signal: AbortSignal,
+  ) => {
+    const answers = await classify.ask({ state, questions: { q: question } }, signal).then(
+      (result) => result.answers,
+      (error: unknown) => {
+        throw shortCause(error, signal)
+      },
+    )
+    const answer = answers.q
+    if (answer.type !== 'choice') throw new Error(`classify answered ${answer.type}, not choice`)
+    const p = answer.probabilities[choice]
+    if (typeof p !== 'number') throw new Error(`classify gave no ${choice} probability`)
+    return p
+  }
   return {
-    async report(state, signal) {
-      const answers = await classify
-        .ask({ state, questions: { route: reportQuestion } }, signal)
-        .then(
-          (result) => result.answers,
-          (error: unknown) => {
-            throw shortCause(error, signal)
-          },
-        )
-      const answer = answers.route
-      if (answer.type !== 'choice') throw new Error(`classify answered ${answer.type}, not choice`)
-      const p = answer.probabilities.report
-      if (typeof p !== 'number') throw new Error('classify gave no report probability')
-      return p
-    },
+    report: (state, signal) => probability(state, reportQuestion, 'report', signal),
   }
 }

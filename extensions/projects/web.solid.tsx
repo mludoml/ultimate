@@ -1,18 +1,18 @@
-import { LayoutGridIcon } from '@lucide/solid'
 import { defineWebExtension } from '@/sdk/solid'
-import { Board } from './board.solid.tsx'
+import { PhoneButton, Picker, pickerDialog } from './picker.solid.tsx'
 import { OpeningBar, Rail } from './rail.solid.tsx'
 
 export default defineWebExtension({
-  slots: { 'shell.rail': Rail, overlay: OpeningBar },
-  surfaces: [
+  slots: {
+    'shell.rail': Rail,
+    overlay: [OpeningBar, Picker],
+    'titlebar.right': [{ component: PhoneButton, phone: true }],
+  },
+  commands: [
     {
-      id: 'projects',
-      title: 'Projects',
-      icon: LayoutGridIcon,
-      description: 'Every project on this machine and what waits in each',
-      order: 5,
-      component: Board,
+      id: 'projects.go',
+      title: 'Go to project…',
+      run: (context) => context.open(pickerDialog),
     },
   ],
 })

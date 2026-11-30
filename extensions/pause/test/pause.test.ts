@@ -16,17 +16,24 @@ import {
   ROOT_CONVERSATION_ID,
 } from '@earendil-works/pi-durable'
 import type { ConversationId, Harness } from '@earendil-works/pi-durable'
-import { afterEach, expect, it } from 'vitest'
+import { afterEach, expect, it, vi } from 'vitest'
 import { prepareHarness } from '../../../server/harness.ts'
 import type { OpenHost } from '../../../server/harness.ts'
 import type { ActionContext } from '../../../server/actions.ts'
-import type { ExtensionHost } from '../../../server/extensions.ts'
 import pauseExtension, { actions, autoPlay, passive, userActions } from '../server.ts'
 import { PauseApi } from '../api.ts'
-import { apis, openers, removeTemp, temp, until } from '../../../test/helpers.ts'
+import {
+  apis,
+  openers,
+  removeTemp,
+  temp,
+  until,
+  createTestExtensionHost,
+} from '../../../test/helpers.ts'
 import { mkdir, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { Standing } from '../../subagents/api.ts'
+import { hold, release } from '../../../lib/harness-hold.ts'
 
 const hosts: OpenHost[] = []
 const homes: string[] = []
@@ -101,19 +108,19 @@ async function fixture(home?: string, retry: { maxRetries?: number } = {}) {
   let opened: OpenHost | undefined
   const services = apis()
   const lifecycle = openers()
-  const host = {
+  const host = createTestExtensionHost({
     ...services,
     harness: () => opened!.harness,
     resource: (() => {
       const resources = new Map<string, unknown>()
-      return <T>(key: string, create: () => T) => {
+      return (key: string, create: () => unknown) => {
         if (!resources.has(key)) resources.set(key, create())
-        return resources.get(key) as T
+        return resources.get(key)
       }
     })(),
     onOpen: lifecycle.onOpen,
     conversations: () => [],
-  } as unknown as ExtensionHost
+  })
   prepared.registry.install(pauseExtension(host))
   /** Open as the server does: the openers settle first, then scheduling resumes. */
   const open = async () => {
@@ -128,6 +135,7 @@ async function fixture(home?: string, retry: { maxRetries?: number } = {}) {
     actions[name](null, { host } as unknown as ActionContext)
   return {
     home,
+    host,
     prepared,
     open,
     action,
@@ -205,6 +213,17 @@ it('lets a running tool finish, starts no generation after it while paused, and 
   expect(notes[0].model?.[0]?.content).toMatch(
     /^Paused for \d+(ms|\.\ds); the run continued after Play\.$/,
   )
+})
+
+it('keeps a chapter switch’s hold when the user plays during it', async () => {
+  const f = await fixture()
+  const { harness } = await f.open()
+  await f.action('pause')
+  hold(f.host, 'chapter switch')
+  await f.action('play')
+  expect((await harness.inspect(context)).scheduling).toBe('paused')
+  release(f.host, 'chapter switch')
+  expect((await harness.inspect(context)).scheduling).toBe('running')
 })
 
 it('reopens paused: nothing starts until play', async () => {
@@ -342,7 +361,7 @@ it('leaves no note when the run handed over during the drain and its successor w
           onYield: () => {
             if (continued) return undefined
             continued = true
-            return { continue: 'keep going' }
+            return { kind: 'continue', continue: 'keep going' }
           },
         }),
       ],
@@ -428,6 +447,43 @@ it('pauses on the first rate-limited answer: the run waits in its retry, fails n
     /^Paused for \d+(ms|\.\ds) \(faux rate limited [\w-]+\); the run continued after Play\.$/,
   )
   expect(await cards()).toHaveLength(1)
+})
+
+it('keeps a manual pause when recording a rate limit fails', async () => {
+  const f = await fixture()
+  const started = Promise.withResolvers<void>()
+  const finish = Promise.withResolvers<void>()
+  f.prepared.faux!.setResponses([
+    async () => {
+      started.resolve()
+      await finish.promise
+      return fauxAssistantMessage('', { stopReason: 'error', errorMessage: limit })
+    },
+    () => fauxAssistantMessage([fauxText('done')]),
+  ])
+  const { root, harness } = await f.open()
+  const submission = await root.submit({ type: 'input', content: 'go' }, context)
+  await started.promise
+  await f.action('pause')
+  const failure = new Error('Cannot record rate limit')
+  const commit = vi.spyOn(harness, 'commit').mockRejectedValueOnce(failure)
+  const reported = Promise.withResolvers<void>()
+  const log = vi.spyOn(console, 'error').mockImplementation((message, error) => {
+    if (message === 'pause: pausing for a rate limit failed:' && error === failure)
+      reported.resolve()
+  })
+  try {
+    finish.resolve()
+    await reported.promise
+    expect(await f.action('state')).toMatchObject({ paused: true })
+    expect((await harness.inspect(context)).scheduling).toBe('paused')
+    expect(f.paused()).toBe(true)
+    await f.action('play')
+    expect((await submission.wait(context)).status).toBe('done')
+  } finally {
+    commit.mockRestore()
+    log.mockRestore()
+  }
 })
 
 it('does not pause again for the rate limit that ends its run: the failure reaches the watchdog without another Play', async () => {
@@ -556,7 +612,7 @@ it('records a limit into a pause the user started, so it still shows', async () 
   expect((await submission.wait(context)).status).toBe('done')
 })
 
-it('plays a rate-limit pause by itself once, N minutes in, only when the user switched it on', async () => {
+it('plays a rate-limit pause by itself once, 30 minutes in, with no setting recorded', async () => {
   const f = await fixture()
   let responses = 0
   f.prepared.faux!.setResponses([
@@ -577,14 +633,7 @@ it('plays a rate-limit pause by itself once, N minutes in, only when the user sw
   const submission = await root.submit({ type: 'input', content: 'go' }, context)
   await until(async () => (await f.action('state')).limit !== undefined)
   const { since } = await f.action('state')
-  // Off by default: no time ever plays it.
-  expect((await f.action('state')).autoPlay).toBeUndefined()
-  expect(await f.autoPlay(since! + 365 * 86_400_000)).toBe(false)
-  expect(f.paused()).toBe(true)
-
-  const set = await f.setAutoPlay(30)
-  expect(set).toMatchObject({ autoPlay: 30, autoPlayAt: since! + 30 * 60_000 })
-  // Not yet due.
+  expect(await f.action('state')).toMatchObject({ autoPlay: 30, autoPlayAt: since! + 30 * 60_000 })
   expect(await f.autoPlay(since! + 29 * 60_000)).toBe(false)
   expect(f.paused()).toBe(true)
   expect(await f.autoPlay(since! + 30 * 60_000)).toBe(true)
@@ -601,8 +650,24 @@ it('plays a rate-limit pause by itself once, N minutes in, only when the user sw
   const notes = (await root.context(context)).entries.filter((entry) => entry.kind === 'pause.note')
   expect(notes[0].data).toMatchObject({ auto: true })
   expect(notes[0].model?.[0]?.content).toMatch(/continued after Ultimate played by itself\.$/)
-  // The setting stays for the next limit.
-  expect((await f.action('state')).autoPlay).toBe(30)
+})
+
+it('holds a rate-limit pause until Play once the user turned playing by itself off', async () => {
+  const f = await fixture()
+  f.prepared.faux!.setResponses([
+    () => fauxAssistantMessage('', { stopReason: 'error', errorMessage: limit }),
+    () => fauxAssistantMessage([fauxText('done')]),
+  ])
+  const { root } = await f.open()
+  expect((await f.setAutoPlay(null)).autoPlay).toBeUndefined()
+  const submission = await root.submit({ type: 'input', content: 'go' }, context)
+  await until(async () => (await f.action('state')).limit !== undefined)
+  const { since, autoPlayAt } = await f.action('state')
+  expect(autoPlayAt).toBeUndefined()
+  expect(await f.autoPlay(since! + 365 * 86_400_000)).toBe(false)
+  expect(f.paused()).toBe(true)
+  await f.action('play')
+  expect((await submission.wait(context)).status).toBe('done')
 })
 
 it('never plays a pause the user pressed, also when a rate limit joins it', async () => {

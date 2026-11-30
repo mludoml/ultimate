@@ -2,7 +2,7 @@
 
 Part of the [extension guide](../../extensions/README.md).
 
-`defineWebExtension({ slots, panels, panelBadges, surfaces, tools, toolLines, entries, link, messageActions, messageDetails, answerLabels, userBubble, compact, documents, commands })`; every key is optional. Extensions load
+`defineWebExtension({ slots, panels, surfaces, tools, toolLines, entries, link, messageActions, messageDetails, answerLabels, userBubble, compact, documents, commands })`; every key is optional. Extensions load
 in parallel, installing independently; contributions follow discovery order: built-in → user → project, then folder name within each source. Give a slot item `{ component, order }` to move it (default order 0, lower first).
 Renderers (`tools`, `toolLines`, `entries`, `link`, `inlineCode`, `codeBlocks`, `messageActions`, `messageDetails`,
 `answerLabels`, `userBubble`, `compact`, `inbox`, `composer`) are in [renderers](renderers.md), `documents` in
@@ -18,15 +18,14 @@ title bar the host shows above every surface.
 | `sidebar`              | Left column (`<Sidebar />`); it disappears while nothing is in it                                                     |
 | `sidebar.top`          | Agent sidebar, after the Agents group and before the roots: background work such as watches                           |
 | `titlebar.brand`       | Title bar, the wordmark beyond a phone; render your own Solid mark (the core's wordmark is not exported)              |
-| `titlebar.project`     | Title bar, in place of the project chip                                                                               |
 | `titlebar.left`        | Title bar above every surface, after the project chip; monospace, one line                                            |
 | `titlebar.right`       | Title bar, right, before the palette button                                                                           |
 | `header.right`         | Right side of the header, before the panel toggle (`<Header>`)                                                        |
 | `statusline.left`      | Bottom status line, left; monospace, one line (`<StatusLine />`)                                                      |
 | `statusline.right`     | Bottom status line, right (`<StatusLine />`); on a phone only `phone: true` items stay, the rest go behind ⋯          |
+| `composer.top`         | One flex row above the composer box, beyond the side chat's; items are `h-5`, may shrink, `ml-auto` goes right        |
 | `composer.toolbar`     | Left of the composer's footer; a size container, condense with `@max-md:` (`<Conversation />`)                        |
 | `composer.status`      | Line under the composer; conversation-specific, monospace, one line (`<Conversation />`)                              |
-| `composer.actions`     | Composer footer, beside Send; input helpers that write into the draft with `insertIntoComposer`                       |
 | `conversation.overlay` | Over the transcript and the composer (`<Conversation />`, `[data-ui="conversation"]`); position it `absolute inset-0` |
 | `transcript.top`       | At the top of a transcript's view as it scrolls, over its rows; `useTranscript()`, `useTranscriptElements()`          |
 | `transcript.start`     | Above a transcript's first row once its whole history is loaded; `useTranscript()` inside                             |
@@ -45,16 +44,6 @@ Tabs of the right panel (toggle: `mod+alt+b`).
 ```tsx
 import { InfoIcon } from '@lucide/solid'
 panels: [{ id: 'info', title: 'Info', icon: InfoIcon, component: InfoPanel }]
-```
-
-`panelBadges` puts a small component after a tab's label (or its icon, when the row is too narrow for labels), by
-panel id: your own panel's or another extension's, such as a count of what waits there. Badges render in discovery
-order; render nothing to show none.
-
-```tsx
-panelBadges: {
-  todos: OpenCount
-}
 ```
 
 Open one from code with `openPanel('info')` from `@/sdk/solid`. A panel with `tab: false` stays out of the tab row until

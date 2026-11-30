@@ -11,7 +11,7 @@ import {
 } from '@/components/ui/command.solid.tsx'
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover.solid.tsx'
 import { ROOT, cn, useAction } from '@/sdk/solid'
-import { shortSpec } from './comments.ts'
+import { shortSpec } from './comments.shared.ts'
 import { RangesAction } from './refs.ts'
 import type { ReviewRange } from './refs.ts'
 
@@ -62,15 +62,9 @@ export function Selector(props: SelectorProps) {
 function Ranges(
   props: Omit<SelectorProps, 'title'> & { query: string; setQuery: (query: string) => void },
 ) {
-  const ranges = useAction(
-    RangesAction,
-    {
-      get conversation() {
-        return props.conversation
-      },
-    },
-    { conversation: ROOT },
-  )
+  const ranges = useAction(RangesAction, () => ({ conversation: props.conversation }), {
+    conversation: ROOT,
+  })
   const [highlight, setHighlight] = createSignal<string>()
   const custom = () => props.query.trim()
   const shown = createMemo(() => {

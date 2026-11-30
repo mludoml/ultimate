@@ -1,7 +1,7 @@
 import { join, resolve } from 'node:path'
 import type { JsonObject } from '@earendil-works/pi-durable'
-import { mergeFamilies, parseFamilies } from './families.ts'
-import type { Families } from './families.ts'
+import { mergeFamilies, parseFamilies } from './families.shared.ts'
+import type { Families } from './families.shared.ts'
 import { readJson, updateJson } from './json-file.ts'
 import { decisionRoot, projectSettings } from './project-setup.ts'
 import { readSettings, userSettingsPath } from './settings.ts'
@@ -90,7 +90,7 @@ export async function readFamilies(
 export async function writeFamilies(userHome: string, projectRoot: string, value: JsonObject) {
   parseFamilies(value)
   await updateJson(familiesPath(userHome), readStored, (stored) => {
-    stored.recent = value
+    stored.recent ??= value
     stored.projects = {
       ...(isObject(stored.projects) ? stored.projects : {}),
       [projectKey(projectRoot)]: value,

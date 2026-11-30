@@ -22,14 +22,17 @@ import {
   provide,
   showSurface,
   switchConversation,
+  TranscriptMark,
+  TranscriptMarks,
   useDocOf,
   useNow,
   useUiState,
   writingAs,
 } from '@/sdk/solid'
-import { parseConversationId, parseEntryId } from '../../lib/ids.ts'
+import { parseConversationId, parseEntryId } from '../../lib/ids.shared.ts'
 import { ConversationRef, Unsummarized } from '../conversations/ui.solid.tsx'
 import { RootComposer } from './banner.solid.tsx'
+import { ForkedHere, ForkMarker, forkPoints } from './fork.solid.tsx'
 import { MemoryCall, NotifyCall, RememberCall } from './calls.solid.tsx'
 import { ForgetAction, MemoryDoc, TallyDoc } from './refs.ts'
 import type { MemoryItem } from './refs.ts'
@@ -161,12 +164,14 @@ const kindSections = [
   ['decision', 'Decisions'],
   ['fact', 'Facts'],
   ['lesson', 'Lessons'],
+  ['archive', 'Archived'],
 ] as const
 
 const kindDots: Record<MemoryItem['kind'], string> = {
   decision: 'bg-brand',
   fact: 'bg-muted-foreground/60',
   lesson: 'bg-amber-500',
+  archive: 'bg-muted-foreground/30',
 }
 
 function MemorySurface() {
@@ -242,7 +247,7 @@ function RootMemory(props: {
         when={slugs().length > 0}
         fallback={
           <p class="py-8 text-[12.5px] text-muted-foreground">
-            No memories yet. @ultimate keeps decisions, facts and lessons here as branches land.
+            No memories yet. @ultimate keeps what future branches need here as work lands.
           </p>
         }
       >
@@ -332,16 +337,19 @@ export default defineWebExtension({
       id: MEMORY_SURFACE,
       title: 'Memory',
       icon: Brain,
-      description: 'What every new branch starts from: decisions, facts and lessons',
+      description:
+        'What every new branch starts from: decisions, facts, lessons and archived features',
       order: MEMORY_AFTER_REVIEW_ORDER,
       component: MemorySurface,
     },
   ],
-  slots: { overlay: [StreamRootsForCommands] },
+  slots: { overlay: [StreamRootsForCommands], 'transcript.start': [ForkMarker] },
   provides: [
     provide(Unsummarized, (id) => {
       const roots = useRoots()
       return () => roots()?.includes(id()) ?? false
     }),
+    provide(TranscriptMarks, forkPoints),
+    provide(TranscriptMark, ForkedHere),
   ],
 })

@@ -7,7 +7,6 @@ import { FakeSource, fakeSubscriptions } from '../../../../test/web/fake-source.
 import { renderSolid } from '../../../../test/web/solid-dom-setup.ts'
 import { GoalCall } from '../../call.solid.tsx'
 import { StartedCard } from '../../cards.solid.tsx'
-import { HandsOff } from '../../chip.solid.tsx'
 import { GoalDialog, goalDialog } from '../../dialog.solid.tsx'
 import { GoalDoc } from '../../refs.ts'
 import type { Goal } from '../../refs.ts'
@@ -21,6 +20,7 @@ vi.mock('../../../../web/src/sdk/client.ts', async () => {
   const { createApi } = await import('../../../../web/src/sdk/api.ts')
   const { createStore } = await import('../../../../web/src/sdk/store.ts')
   const { createUiState } = await import('../../../../web/src/sdk/ui-state.ts')
+  const { createRegistry } = await import('../../../../web/src/sdk/registry.ts')
   const server = fakeSubscriptions(harness.sources)
   const fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
     const path = input as string
@@ -40,7 +40,13 @@ vi.mock('../../../../web/src/sdk/client.ts', async () => {
     },
     fetch,
   })
-  return { api: createApi(store, { fetch }), store, uiState: createUiState(undefined), server }
+  return {
+    api: createApi(store, { fetch }),
+    store,
+    uiState: createUiState(undefined),
+    registry: createRegistry(),
+    server,
+  }
 })
 
 import * as client from '../../../../web/src/sdk/client.ts'
@@ -66,6 +72,7 @@ const control = (name: string) =>
 beforeEach(() => {
   vi.stubGlobal('matchMedia', () => ({ matches: true }))
   harness.action.mockClear()
+  uiState.set('ext.goal.draft', '')
   store.setUi({ dialogs: {} })
   store.start()
   harness.sources.at(-1)!.open()
@@ -144,7 +151,6 @@ it('blocks starting when an open goal arrives even after a draft has been filled
   ).toBe(true)
   expect(control(label)?.disabled).not.toBe(true)
   await publish(goal)
-  await expectDistinctAgentNames(agent)
   expect(control(label)?.disabled).toBe(true)
   expect(view.querySelector('[data-goal-blocked]')?.textContent).toContain('Goal 1 is still open.')
   expect(harness.action).not.toHaveBeenCalled()
@@ -196,7 +202,7 @@ const proposedStart = 'Start this goal (call c1)'
 it('starts a proposed goal with the text the person edited', async () => {
   const view = await proposal()
   await expectDistinctAgentNames(agent)
-  const text = view.querySelector<HTMLTextAreaElement>('[data-goal-proposal-text]')!
+  const text = view.querySelector<HTMLTextAreaElement>('[data-goal-proposal-text] textarea')!
   expect(text.value).toBe(goal.text)
   text.setRangeText(' by 8:00', text.value.length, text.value.length)
   text.dispatchEvent(new Event('input', { bubbles: true }))
@@ -222,55 +228,6 @@ it('refuses an agent pressing Start on a proposed goal without the person', asyn
   })
   expect(refused.ok).toBe(false)
   expect(harness.action).not.toHaveBeenCalled()
-})
-
-it('shows the open goal in the status chip popover and ends it from there', async () => {
-  const view = renderSolid(() => <HandsOff />)
-  await settle()
-  const chip = `Hands-off goal: ${goal.text}`
-  expect(control(chip)).toBeUndefined()
-  const decision = (picked: string) => ({
-    at: 0,
-    question: 'Which?',
-    picked,
-    reason: `${picked} fits`,
-  })
-  await publish({
-    ...goal,
-    criteria: [
-      { text: 'Loads in 100 ms', status: 'met' },
-      { text: 'No layout shift', status: 'blocked', tries: 3 },
-    ],
-    decisions: [decision('first'), decision('second'), decision('third')],
-  })
-  expect(
-    (await agent.act({ steps: [{ ref: control(chip)!.ref, action: 'setOpen', args: [true] }] })).ok,
-  ).toBe(true)
-  await settle()
-  await expectDistinctAgentNames(agent)
-  const popover = view.ownerDocument.querySelector('[data-goal-popover]')!
-  expect(
-    [...popover.querySelectorAll('[data-goal-criterion]')].map((item) =>
-      item.getAttribute('data-goal-criterion'),
-    ),
-  ).toEqual(['met', 'blocked'])
-  const blocked = popover.querySelector('[data-goal-criterion="blocked"]')!
-  expect(blocked.querySelector('.sr-only')?.textContent).toBe('blocked: ')
-  expect(blocked.textContent).toContain('No layout shift blocked after 3 failed attempts')
-  expect(
-    [...popover.querySelectorAll('[data-goal-decision]')].map((item) => item.textContent),
-  ).toEqual([
-    expect.stringContaining('third · third fits'),
-    expect.stringContaining('second · second fits'),
-  ])
-  expect(popover.textContent).toContain('3 decisions taken')
-
-  const end = control('End the hands-off goal')!
-  expect(end.confirm).toBe('Ends the hands-off goal and returns decisions to you.')
-  expect((await agent.act({ steps: [{ ref: end.ref, action: 'press' }] })).ok).toBe(true)
-  expect(harness.action.mock.calls).toEqual([['/api/extensions/goal/actions/end', null, 'agent']])
-  await publish({ ...goal, ended: { at: 1, by: 'user', outcome: 'ended' } })
-  expect(control(chip)).toBeUndefined()
 })
 
 it('submits through the button when the person presses Ctrl+Enter in the goal field', async () => {

@@ -36,8 +36,8 @@ import {
   useDocOf,
 } from '@/sdk/solid'
 import { InfoAction, stateLabel, useWorkspaceIndex } from '../workspaces/ui.solid.tsx'
-import { criteriaOf, sectionsOf, verbatim } from './body.ts'
-import { confirmed, criteriaCounts, criteriaOfBody, finished, number } from './progress.ts'
+import { criteriaOf, sectionsOf, verbatim } from './body.shared.ts'
+import { confirmed, criteriaCounts, criteriaOfBody, finished, number } from './progress.shared.ts'
 import { ProgressDoc } from './refs.ts'
 import type { Epic, Estimate, Plan, Task } from './refs.ts'
 
@@ -200,15 +200,11 @@ function Note(props: { note: Task['notes'][number]; clamp?: boolean }) {
 function IsolateRow(props: { child: ConversationId; coordinator: ConversationId }) {
   const child = useConversationSummary(() => props.child)
   const parent = useConversationSummary(() => child()?.parentConversationId ?? props.coordinator)
-  const { data } = useAction(
-    InfoAction,
-    {
-      get id() {
-        return props.child
-      },
-    },
-    { conversation: ROOT, on: () => [child()?.busy, parent()?.busy], focus: true },
-  )
+  const { data } = useAction(InfoAction, () => ({ id: props.child }), {
+    conversation: ROOT,
+    on: () => [child()?.busy, parent()?.busy],
+    focus: true,
+  })
   return (
     <Show when={data()}>
       {(isolate) => (
