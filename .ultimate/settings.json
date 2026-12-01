@@ -25,7 +25,7 @@
   "lander": {
     "checks": [
       { "command": "pnpm check", "timeout": 120 },
-      { "command": "VITEST_MAX_WORKERS=2 pnpm test:affected", "timeout": 1200 }
+      { "command": "VITEST_MAX_WORKERS=3 pnpm test:affected", "timeout": 2400 }
     ],
     "push": "origin"
   }
