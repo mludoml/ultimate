@@ -26,7 +26,8 @@ Exactly one per automation:
   Any other unplanned exit wakes only the watcher, to repair or escalate. The third failure in a row (a FIRE or an hour
   of running resets the count), or a watcher whose turn ends mid-repair, escalates instead: the script stops as
   `failed`, subscribers get `automations.escalated`, and @ultimate a message. Pausing stops the watcher's turn and
-  its queued inputs, deleting also concludes it, and briefs or failures still on their way to a stopped automation's
+  its queued inputs, deleting also concludes it, and so does the script finishing (a one-shot's FIRE or a clean
+  `DONE`); a later failure delivered to it resumes it. Briefs or failures still on their way to a stopped automation's
   watcher are dropped. A watcher cannot resume an automation its owner stopped.
 
 ## Actions
@@ -35,7 +36,7 @@ Each automation has one or both:
 
 - `prompt` starts a fresh run conversation per fire, labelled `automation`, titled with the name and local fire time; a
   nonempty FIRE text is appended as `\n\nFired: <text>`. Runs record status and the first answer line; the ledger keeps
-  the last 50 per automation.
+  the last 50 per automation, and a run that is still going until it ends.
 - `subscribers` wakes existing conversations with an `automations.fired` input `{id, name, text}`. A subscriber is
   `#12` or a standing agent's `@name`, resolved at delivery, so `@ultimate` follows it across chapters. With a
   `prompt`, subscribers are woken when each run ends instead, with an `automations.finished` input whose text is the
@@ -53,7 +54,8 @@ one skipped beside a still-working run starts nothing, so a long deploy run does
 An optional `agent` runs prompt runs with that definition's instructions, tools (minus `automation`, and `subagent`
 unless its `tools` lists it), model and thinking, discovered as in subagents; its isolate is ignored and unknown names
 are refused. Without one, runs copy the root agent minus the automation tool, on the default model.
-`model {provider, modelId}` and `thinking` override either. Enabled automations add a line each to the prompt, such as `when @ultimate context ≥ 80%`.
+`model {provider, modelId}` and `thinking` override either. The prompt lists enabled triggers even in conversations
+without the direct `automation` tool, except the prompt runs themselves, which exclude the automations extension.
 
 ## Tool
 

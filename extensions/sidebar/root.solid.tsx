@@ -22,12 +22,7 @@ import { ActivityAction } from '../conversations/refs.ts'
 import { AgentMark, ConversationPhase, FeatureTag } from '../conversations/ui.solid.tsx'
 import { MemoryDoc, TallyDoc } from '../lineage/refs.ts'
 import { MEMORY_SURFACE, useOpenMemory } from '../lineage/ui.solid.tsx'
-import {
-  conversationState,
-  conversationWait,
-  useRemoteProgress,
-  waitLabel,
-} from '../messages/ui.solid.tsx'
+import { conversationState, conversationWait, waitLabel } from '../messages/ui.solid.tsx'
 import { RunsDoc } from '../subagents/refs.ts'
 import { ProgressAction } from '../workspaces/refs.ts'
 import type { WorkspaceIndex } from '../workspaces/types.ts'
@@ -35,7 +30,7 @@ import { CommitCount, Review } from '../workspaces/ui.solid.tsx'
 import type { Landing } from './landings.web.ts'
 import { earlierKey, foldLines } from './fold.web.ts'
 import type { FoldLine } from './fold.web.ts'
-import { PreviewUp, UnderRow } from './points.web.ts'
+import { PreviewUp, RowEnd, UnderRow } from './points.web.ts'
 import { ChildRow, EpicLine, RenameField, RowMenu, useRename } from './rows.solid.tsx'
 import { Section } from './section.solid.tsx'
 import { shell, useData, useSidebarState, useSurface } from './state.solid.tsx'
@@ -75,6 +70,7 @@ const appearance = {
   waiting: ['text-amber-700 dark:text-amber-300', 'bg-amber-400', 'waiting'],
   paused: ['text-warning', 'bg-amber-400', 'paused'],
   quiet: ['text-muted-foreground/70', 'bg-muted-foreground/40', 'idle'],
+  unseen: ['text-muted-foreground/70', 'bg-brand', 'unseen'],
 } as const
 
 function useBranchState(id: () => ConversationId, reviewing: () => boolean) {
@@ -83,10 +79,6 @@ function useBranchState(id: () => ConversationId, reviewing: () => boolean) {
   const previewUp = useProvided(PreviewUp, id)
   const facts = createMemo(() => data.facts(id(), data.working().has(id()) || data.underway(id())))
   const wait = createMemo(() => conversationWait(facts(), data.log(), data.timers()))
-  const remote = useRemoteProgress(() => {
-    const current = wait()
-    return current?.on === 'remote' ? current.project : undefined
-  })
   return createMemo((): { label: string; tone: keyof typeof appearance } => {
     const queued = data.index().queue.find((item) => item.conversationId === id())
     if (queued?.state === 'landing') return { label: 'landing', tone: 'success' }
@@ -102,16 +94,7 @@ function useBranchState(id: () => ConversationId, reviewing: () => boolean) {
     }
     if (state === 'waits')
       return { label: previewUp() ? 'preview awaits you' : 'waits on you', tone: 'waiting' }
-    if (state === 'awaiting') {
-      const current = wait()
-      const label = waitLabel(
-        current,
-        data.ultimateId(),
-        data.primaryWait(),
-        current?.on === 'remote' ? remote() : data.remote(),
-      )
-      return { label: label!, tone: 'awaiting' }
-    }
+    if (state === 'awaiting') return { label: waitLabel(wait())!, tone: 'awaiting' }
     if (state === 'failed') return { label: 'failed', tone: 'failed' }
     return previewUp()
       ? { label: 'preview up', tone: 'awaiting' }
@@ -198,7 +181,10 @@ function PhasedFlightRow(props: {
     () => props.id,
     () => props.reviewing,
   )
-  const looks = () => appearance[state().tone]
+  const looks = () =>
+    state().tone === 'quiet' && data.unseen(conversation())
+      ? appearance.unseen
+      : appearance[state().tone]
   const latest = () => Math.max(conversation().inputAt ?? 0, conversation().answerAt ?? 0)
   const title = () => conversation().title ?? `#${props.id}`
   return (
@@ -237,6 +223,7 @@ function PhasedFlightRow(props: {
             >
               {title()}
             </span>
+            <Provided point={RowEnd} input={{ conversation: props.id }} />
           </span>
           <span class="flex w-full min-w-0 items-center gap-1.5 pl-3 font-mono text-[10px] leading-4 text-muted-foreground">
             <Show when={feature()}>

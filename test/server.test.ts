@@ -21,7 +21,7 @@ import { Metadata } from '../server/metadata.ts'
 import type { ServerEvents } from '../shared/protocol.ts'
 import { Logins } from '../extensions/models/server.ts'
 import { fixture, orderedSource, servers } from './server-fixture.ts'
-import { eventHost } from './helpers.ts'
+import { eventHost, notices } from './helpers.ts'
 import { writeSecret } from '../extensions/secrets/store.ts'
 import { UserInputEvent } from '../shared/events.ts'
 
@@ -42,9 +42,10 @@ export const actions = { stop: async () => { remove(); return true } }`,
       const viewers = () =>
         stream.events.filter((event) => event.name === 'viewer').map((event) => event.data)
       await until(() => viewers().length === 1)
-      expect(stream.events.map((event) => event.name).slice(0, 3)).toEqual([
+      expect(stream.events.map((event) => event.name).slice(0, 4)).toEqual([
         'stream',
         'viewer',
+        'pages',
         'system',
       ])
       expect(viewers()).toEqual([{ viewer: 'desktop-other' }])
@@ -53,6 +54,37 @@ export const actions = { stop: async () => { remove(); return true } }`,
       expect(viewers()[1]).toEqual({})
     } finally {
       await stream.close()
+    }
+  })
+  it('lists the pages people announced, with whose view each shows, until their stream closes', async () => {
+    const { server } = await fixture(false, {
+      viewers: `import { defineExtension } from '@earendil-works/pi-durable'
+export default host => {
+  host.viewers.identify(() => 'guest')
+  return defineExtension({ name: 'viewers' })
+}`,
+    })
+    const watcher = await attach(server, { view: false })
+    const guest = await attach(server, { view: false })
+    try {
+      const pages = () =>
+        watcher.events.findLast((event) => event.name === 'pages')?.data as ServerEvents['pages']
+      const announce = async (page: typeof guest, visible: boolean) => {
+        const { id } = page.events.find((event) => event.name === 'stream')!.data as { id: string }
+        const response = await post(server, `/api/events/${id}/presence`, { visible })
+        expect(response).toEqual({ status: 200, data: { ok: true } })
+      }
+      await until(() => pages() !== undefined)
+      expect(pages()).toEqual([])
+      await announce(guest, true)
+      await until(() => pages().length === 1)
+      expect(pages()).toEqual([{ viewer: 'guest', device: 'desktop other', visible: true }])
+      await announce(guest, false)
+      await until(() => !pages()[0]?.visible)
+      await guest.close()
+      await until(() => pages().length === 0)
+    } finally {
+      await Promise.all([watcher.close(), guest.close()])
     }
   })
   it('admits registered identities for API, SSE, actions and assets, then revokes on disposal and unload', async () => {
@@ -319,11 +351,10 @@ export const actions={ late: async()=>{host.onOpen(async()=>{opened=true}); retu
     )
     await server.extensions.close()
     expect(await readFile(join(server.host.userHome, 'cleanup-ok'), 'utf8')).toBe('yes')
-    await until(() =>
-      stream.events.some(
-        (e) => e.name === 'notice' && JSON.stringify(e.data).includes('cleanup test failure'),
-      ),
+    await until(async () =>
+      (await notices(server)).some((notice) => notice.message.includes('cleanup test failure')),
     )
+    expect(stream.events.some((event) => event.name === 'notice')).toBe(false)
     await stream.close()
   })
 
@@ -770,9 +801,10 @@ export default host => {
   it('streams a SQLite tool turn as ops that exactly replicate the committed view', async () => {
     const { server } = await fixture()
     const stream = await attach(server)
-    expect(stream.events.slice(0, 7).map((event) => event.name)).toEqual([
+    expect(stream.events.slice(0, 8).map((event) => event.name)).toEqual([
       'stream',
       'viewer',
+      'pages',
       'system',
       'conversations',
       'ui',

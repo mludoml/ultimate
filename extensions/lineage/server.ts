@@ -1,6 +1,7 @@
 import { parseConversationId } from '../../lib/ids.shared.ts'
 import type {
   CompactionResult,
+  ContextView,
   ConversationId,
   ConversationRecord,
   Cursor,
@@ -41,21 +42,11 @@ import { isSideChat } from '../../lib/acting-as.ts'
 import type { ActionInput } from '../../lib/actions.ts'
 import type { ActionContext } from '../../server/actions.ts'
 import type { ExtensionHost } from '../../server/extensions.ts'
-import { SubmissionLanded, WorkspacesApi } from '../workspaces/api.ts'
+import { Branches, SubmissionLanded, WorkspacesApi } from '../workspaces/api.ts'
 import type { LandedData } from '../workspaces/api.ts'
-import {
-  Branch,
-  Branched,
-  LineageApi,
-  Memory,
-  MemorySearch,
-  Replies,
-  Rooted,
-  Roots,
-  Tally,
-} from './api.ts'
+import { Branch, Branched, LineageApi, Memory, MemorySearch, Rooted, Roots, Tally } from './api.ts'
 import { ConversationsApi, Trees } from '../conversations/api.ts'
-import { Standing, Started } from '../subagents/api.ts'
+import { Standing, Started, Subagents } from '../subagents/api.ts'
 import { spawn } from 'node:child_process'
 import {
   CompactAction,
@@ -70,11 +61,11 @@ import { BranchedEntry } from './entries.shared.ts'
 import { NoteEntry } from '../entries/api.ts'
 import {
   applyMemoryOps,
+  ARCHIVE_BODY_CHARS,
   BODY_CHARS,
   LINE_CHARS,
   memoryBrief,
   MEMORY_RULES,
-  MEMORY_SLUG,
   memoryIndex,
   memoryText,
 } from './memory.ts'
@@ -87,6 +78,7 @@ import { admitCompaction } from '../../lib/compaction.ts'
 import { githubRepo } from '../../lib/project-identity.ts'
 import { safeToRerun } from '../../lib/replay.ts'
 import { checkpointEvery } from '../../shared/checkpoint.ts'
+import { UiState } from '../../shared/ui-state.ts'
 
 export type BranchImage = { data: string; mimeType: string }
 
@@ -364,9 +356,10 @@ function watchTally(host: ExtensionHost, ctx: Context) {
 }
 
 function lineage(host: ExtensionHost) {
+  const done = { status: 'terminal', outcome: { status: 'completed', result: null } } as const
   const Notify = defineTask<
-    { target: ConversationId; wake: boolean },
-    { phase: 'wait' } | { phase: 'deliver'; title?: string; text: string; answer: EntryId | 0 },
+    { target: ConversationId; wake: boolean; after?: EntryId },
+    { phase: 'wait' } | { phase: 'deliver'; title?: string; text: string; answer?: EntryId },
     null
   >({
     name: 'lineage.notify',
@@ -374,45 +367,29 @@ function lineage(host: ExtensionHost) {
     initial: () => ({ phase: 'wait' }),
     phases: {
       wait: async (task, runtime, ctx) => {
-        const { target } = task.input
-        let said = ''
-        let answerId: EntryId | 0 = 0
+        const { target, after } = task.input
+        let answer: { id: EntryId; text: string } | undefined
         for (;;) {
-          const targetEntryWrittenAfterSubscription = Promise.withResolvers<void>()
+          const targetChanged = Promise.withResolvers<void>()
           const unsubscribe = onCommit(host.harness(), (publication) => {
             if (
               publication.changes.some(
-                (change) => change.type === 'entry' && change.value.conversationId === target,
+                (change) =>
+                  (change.type === 'entry' && change.value.conversationId === target) ||
+                  (change.type === 'document' &&
+                    change.kind === 'change' &&
+                    change.record.kind === UiState.definition.kind &&
+                    change.ops.some((op) => JSON.stringify(op).includes(CONCLUDED_KEY))),
               )
             )
-              targetEntryWrittenAfterSubscription.resolve()
+              targetChanged.resolve()
           })
           try {
             await (await runtime.conversation(target, ctx))?.waitForIdle(ctx)
-            const view = await runtime.context(target, ctx)
-            said = ''
-            answerId = 0
-            for (let index = view.entries.length - 1; index >= 0 && !said; index--) {
-              const inheritedAnswer = view.entries[index].conversationId !== target
-              if (inheritedAnswer) continue
-              const answer = view.contributions[index].findLast(
-                (message) => message.role === 'assistant' && contentText(message.content).trim(),
-              )
-              if (answer) {
-                said = contentText(answer.content).trim()
-                answerId = view.entries[index].id
-              }
-            }
-            const caller = runtime.conversationId
-            const lastNotifiedAnswer = (await host.harness().snapshot(Notified, caller, ctx))
-              ?.answers[target]
-            const answerAlreadyReplied =
-              answerId !== 0 && (await host.want(Replies)?.replied(target, caller, answerId, ctx))
-            const callerHasNotReceivedAnswer =
-              !answerAlreadyReplied &&
-              (lastNotifiedAnswer === undefined || answerId > lastNotifiedAnswer)
-            if (callerHasNotReceivedAnswer) break
-            await awaitWithContext(targetEntryWrittenAfterSubscription.promise, ctx)
+            answer = newAnswer(await runtime.context(target, ctx), target, after)
+            if (answer) break
+            if (await host.harness().commit((tx) => concludedTree(host, tx, target), ctx)) break
+            await awaitWithContext(targetChanged.promise, ctx)
           } finally {
             unsubscribe()
           }
@@ -424,12 +401,15 @@ function lineage(host: ExtensionHost) {
             checkpoint: {
               phase: 'deliver',
               ...(title ? { title } : {}),
-              text: said
-                ? said.length > FINISHED_CHARS
-                  ? `${said.slice(0, FINISHED_CHARS)}…`
-                  : said
-                : 'It gave no answer.',
-              answer: answerId,
+              ...(answer
+                ? {
+                    text:
+                      answer.text.length > FINISHED_CHARS
+                        ? `${answer.text.slice(0, FINISHED_CHARS)}…`
+                        : answer.text,
+                    answer: answer.id,
+                  }
+                : { text: concludedText(target, 'was concluded without a new answer') }),
             },
           }),
           ctx,
@@ -440,28 +420,35 @@ function lineage(host: ExtensionHost) {
         const { title, text, answer } = task.state.checkpoint as {
           title?: string
           text: string
-          answer: EntryId | 0
+          answer?: EntryId
         }
-        const answerKeyedRequestId = answer
-          ? `lineage:notify:${target}:answer:${answer}`
-          : `lineage:notify:${target}:${task.id}`
         const caller = runtime.conversationId
-        const legacyTaskKeyedRequestId = `lineage:notify:${target}:${task.id}`
-        const deliveryMissingOnlyReceipt = await host
-          .harness()
-          .commit(
-            async (tx) =>
-              (await tx.submissionByRequest(caller, answerKeyedRequestId)) ??
-              (await tx.submissionByRequest(caller, legacyTaskKeyedRequestId)),
-            ctx,
-          )
-        if (!deliveryMissingOnlyReceipt && wake)
+        if (answer === undefined) {
+          const concluded = { from: target, requestId: `lineage:notify:concluded:${task.id}` }
+          if (wake) {
+            const { data, content } = note(text, concluded)
+            await (await runtime.conversation(caller, ctx))!.submit(
+              {
+                type: 'input',
+                content,
+                whenBusy: 'followUp',
+                requestId: concluded.requestId,
+                entry: { kind: NoteEntry.kind, data },
+              },
+              ctx,
+            )
+          } else await leaveNote(host, caller, text, concluded)
+          await runtime.commit(() => done, ctx)
+          return
+        }
+        const requestId = `lineage:notify:${target}:answer:${answer}`
+        if (wake)
           await (await runtime.conversation(caller, ctx))!.submit(
             {
               type: 'input',
               content: finishedText(target, title, text),
               whenBusy: 'followUp',
-              requestId: answerKeyedRequestId,
+              requestId,
               entry: {
                 kind: FinishedEntry.kind,
                 data: { from: target, text, ...(title ? { title } : {}) },
@@ -469,23 +456,19 @@ function lineage(host: ExtensionHost) {
             },
             ctx,
           )
-        else if (!deliveryMissingOnlyReceipt)
+        else
           await leaveNote(host, caller, text, {
             from: target,
             source: 'finished',
             ...(title ? { data: { title } } : {}),
-            requestId: answerKeyedRequestId,
+            requestId,
           })
-        await runtime.commit(async (tx) => {
-          ;(await tx.doc(Notified, caller)).answers[target] = answer
-          return { status: 'terminal', outcome: { status: 'completed', result: null } }
-        }, ctx)
+        await runtime.commit(() => done, ctx)
       },
     },
     abort: (_task, runtime, ctx) =>
       runtime.commit(() => ({ status: 'terminal', outcome: { status: 'aborted' } }), ctx),
   })
-  const done = { status: 'terminal', outcome: { status: 'completed', result: null } } as const
   const WakeAfterPlacedManualCompaction = defineTask<
     { id: ConversationId; compaction: TaskId },
     { phase: 'deliver' } | { phase: 'compacted' },
@@ -570,16 +553,6 @@ function landingNote(landing: LandedData) {
   return { text: modelTextWithoutStaleSubmitSummary, data: cardDataIncludingSubmitSummary }
 }
 
-export const Notified = defineDoc<{ answers: Record<string, EntryId | 0> }>({
-  kind: 'lineage.notified',
-  checkpointWhen: checkpointEvery(100),
-  version: 1,
-  scope: 'conversation',
-  history: 'latest',
-  fork: 'current',
-  initial: () => ({ answers: {} }),
-})
-
 const NotifyReceipts = defineDoc<{ calls: Record<string, TaskId[]> }>({
   kind: 'lineage.notify-receipts',
   checkpointWhen: checkpointEvery(100),
@@ -589,6 +562,32 @@ const NotifyReceipts = defineDoc<{ calls: Record<string, TaskId[]> }>({
 })
 
 const FINISHED_CHARS = 1500
+function newAnswer(view: ContextView, target: ConversationId, after: EntryId | undefined) {
+  for (let index = view.entries.length - 1; index >= 0; index--) {
+    const entry = view.entries[index]
+    if (after !== undefined && entry.id <= after) return undefined
+    if (entry.conversationId !== target) continue
+    for (const message of view.contributions[index].toReversed()) {
+      const text =
+        message.role === 'assistant' &&
+        (message.stopReason === 'stop' || message.stopReason === 'length')
+          ? contentText(message.content).trim()
+          : ''
+      if (text) return { id: entry.id, text }
+    }
+  }
+  return undefined
+}
+const CONCLUDED_KEY = 'ext.conversations.concluded'
+const concludedText = (id: ConversationId, what: string) =>
+  `#${id} ${what}, so it will never answer again; read its last answer with codemode \`ultimate.entries(${id})\` instead.`
+async function concludedTree(host: Pick<ExtensionHost, 'need'>, tx: Tx, id: ConversationId) {
+  const concluded = await host.need(ConversationsApi).concludedIn(tx)
+  for (let at: ConversationId | undefined = id; at !== undefined;)
+    if (concluded.has(at)) return true
+    else at = (await tx.conversation(at))?.owner?.conversationId
+  return false
+}
 const finishedText = (id: ConversationId, title: string | undefined, text: string) =>
   `#${id} finished${title ? ` · ${title}` : ''}\n\nIts last answer:\n${text}`
 
@@ -1359,7 +1358,7 @@ export default function lineageExtension(host: ExtensionHost) {
       defineTool({
         name: 'notify',
         description:
-          'Get told when conversation `id` finishes: once it and its subagents are idle (at once if it already is), you receive "#id finished" with its title and last answer. An answer you already received is not sent again: you are told when it next finishes. `wake` (default true) starts your next run with it; `wake: false` leaves it as a note you read with your next input. Calling it again for the same id replaces the earlier request.',
+          'Get told when conversation `id` next finishes: once it and its subagents are idle after an answer it writes from now on, you receive "#id finished" with its title and last answer. Your own subagent or branch needs none: its report reaches you anyway. `wake` (default true) starts your next run with it; `wake: false` leaves it as a note you read with your next input. Calling it again for the same id replaces the earlier request.',
         parameters: obj({
           id: int({ minimum: 1 }),
           wake: opt(bool()),
@@ -1371,10 +1370,28 @@ export default function lineageExtension(host: ExtensionHost) {
           const target = parseConversationId(id)
           const from = api.conversationId
           if (target === from) throw new Error('A conversation cannot notify on itself')
+          const reportsToCaller =
+            (await host.harness().snapshot(Subagents, from, ctx))?.agents[String(target)] !==
+              undefined || (await host.want(Branches)?.starter(target, ctx)) === from
+          if (reportsToCaller)
+            return {
+              output: [
+                {
+                  type: 'text',
+                  text: `#${target} is your own subagent or branch, so notify set up nothing: its reports reach you as usual.`,
+                },
+              ],
+            }
           const replaced = await api.commit(async (tx) => {
             const receipt = await tx.doc(NotifyReceipts, api.taskId)
             if (receipt.calls[api.callId]) return [...receipt.calls[api.callId]]
-            if (!(await tx.conversation(target))) throw new Error(`No conversation #${target}`)
+            if (!(await tx.conversation(target)))
+              throw new Error(
+                `No conversation #${target}; check the id with codemode \`ultimate.conversations()\`.`,
+              )
+            if (await concludedTree(host, tx, target))
+              throw new Error(concludedText(target, 'is concluded'))
+            const after = await tx.latestEntryId(target)
             const pending: TaskId[] = []
             let cursor: Cursor | undefined
             do {
@@ -1393,8 +1410,12 @@ export default function lineageExtension(host: ExtensionHost) {
             } while (cursor)
             await tx.createTask(
               Notify,
-              { target, wake },
-              { conversationId: from, ownership: { kind: 'conversation' }, background: true },
+              { target, wake, ...(after === undefined ? {} : { after }) },
+              {
+                conversationId: from,
+                ownership: { kind: 'conversation' },
+                background: true,
+              },
             )
             receipt.calls[api.callId] = pending
             return pending
@@ -1405,7 +1426,7 @@ export default function lineageExtension(host: ExtensionHost) {
             output: [
               {
                 type: 'text',
-                text: `You will ${wake ? 'be woken' : 'get a note'} when #${target} finishes.`,
+                text: `You will ${wake ? 'be woken' : 'get a note'} when #${target} next finishes; an answer it already gave is not sent.`,
               },
             ],
           }
@@ -1493,28 +1514,20 @@ export default function lineageExtension(host: ExtensionHost) {
       defineTool({
         name: 'remember',
         deferred: true,
-        description: `Change a root's project memory in one atomic batch. Memory is for what a future branch would get wrong without it: the user's way of working, standing decisions with their reason, lessons from real incidents, and kind 'archive' for a pointer to a shelved feature's archive entry (the archive skill); never what code, docs, git or your prompt show, one-off outcomes or tabled ideas. Limits, checked before anything is written: ${MEMORY_RULES}. One op over a limit refuses the whole batch, so count a line's characters before you send it and keep detail in the body. Ops are {op:'add', slug, kind: 'decision'|'fact'|'lesson'|'archive', line, body, source?}, {op:'update', slug, kind?, line?, body?, source?} and {op:'delete', slug}; source is \`#<conversation>/<entry>\`. \`root\` defaults to your tree's root, or outside a tree to the project's only root.`,
+        description: `Change a root's project memory in one atomic batch. Memory is for what a future branch would get wrong without it: the user's way of working, standing decisions with their reason, lessons from real incidents, and kind 'archive' for a shelved feature's full archive entry (the archive skill); never what code, docs, git or your prompt show, one-off outcomes or tabled ideas. Limits, checked before anything is written: ${MEMORY_RULES}. One op over a limit refuses the whole batch, so count a line's characters before you send it and keep detail in the body. Ops are {op:'add', slug, kind: 'decision'|'fact'|'lesson'|'archive', line, body, source?}, {op:'update', slug, kind?, line?, body?, source?} and {op:'delete', slug}; source is \`#<conversation>/<entry>\`. \`root\` defaults to your tree's root, or outside a tree to the project's only root.`,
         parameters: obj({
           root: opt(int({ minimum: 1 })),
           ops: arr(
             obj({
               op: strEnum(['add', 'update', 'delete']),
-              slug: str({
-                pattern: MEMORY_SLUG.source,
-                maxLength: 48,
-                description: 'kebab-case, at most 48 characters',
-              }),
+              slug: str({ description: 'kebab-case, at most 48 characters' }),
               kind: opt(strEnum(['decision', 'fact', 'lesson', 'archive'])),
               line: opt(
-                str({
-                  maxLength: LINE_CHARS,
-                  description: `The index line: one line, at most ${LINE_CHARS} characters`,
-                }),
+                str({ description: `The index line: one line, at most ${LINE_CHARS} characters` }),
               ),
               body: opt(
                 str({
-                  maxLength: BODY_CHARS,
-                  description: `The full memory, at most ${BODY_CHARS} characters; split longer text across memories`,
+                  description: `The full memory, at most ${BODY_CHARS} characters (${ARCHIVE_BODY_CHARS} for kind archive, which stays whole); split a longer decision, fact or lesson across memories`,
                 }),
               ),
               source: opt(str({ description: '#<conversation>/<entry>' })),

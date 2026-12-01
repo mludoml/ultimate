@@ -1,30 +1,20 @@
 import type { ConversationId } from '@earendil-works/pi-durable'
-import { defineDoc, ROOT_CONVERSATION_ID } from '@earendil-works/pi-durable'
+import { ROOT_CONVERSATION_ID } from '@earendil-works/pi-durable'
 import type { Tx } from '@earendil-works/pi-durable'
 import { randomUUID } from 'node:crypto'
 import { appendFileSync, writeFileSync } from 'node:fs'
-import { mkdir, open, readdir, rm } from 'node:fs/promises'
+import { mkdir, open, readdir, readFile, rm } from 'node:fs/promises'
 import { join } from 'node:path'
 import { isMissing, inProcess } from '../../lib/errors.shared.ts'
 import { readPidFile, spawnGroup, stopGroup, sweepPidFiles } from '../../lib/process-group.ts'
 import type { ExtensionHost } from '../../server/extensions.ts'
-import { checkpointEvery } from '../../shared/checkpoint.ts'
+import { BackgroundGroups } from './api.ts'
 
 export type Started = { conversation: ConversationId; name: string }
 
-export const BackgroundGroups = defineDoc<{ started: Record<string, string[]> }>({
-  kind: 'coding-tools.background',
-  checkpointWhen: checkpointEvery(100),
-  version: 1,
-  scope: 'conversation',
-  history: 'latest',
-  fork: 'initial',
-  initial: () => ({ started: {} }),
-})
-
 const groups = (home: string) => join(home, 'background')
 const conversationGroups = (home: string, id: string) => join(groups(home), id)
-const startedByThisProcess = (name: string) => name.startsWith(`${process.pid}-`)
+export const startedByThisProcess = (name: string) => name.startsWith(`${process.pid}-`)
 const quoted = (text: string) => `'${text.replaceAll("'", `'\\''`)}'`
 export const dropHostNodeEnv = 'unset NODE_ENV'
 
@@ -42,13 +32,25 @@ export async function startBackground(
   const pidFile = join(directory, `${name}.pid`)
   const log = join(directory, `${name}.log`)
   writeFileSync(log, '')
-  const group = spawnGroup(
-    'bash',
-    ['-c', `exec </dev/null >>${quoted(log)} 2>&1\n${dropHostNodeEnv}\n${command}`],
-    { cwd, pidFile },
-  )
-  const { pid } = group.child
-  if (pid === undefined) throw new Error('The background command did not start')
+  const commandFile = join(directory, `${name}.cmd`)
+  writeFileSync(commandFile, command)
+  let group: ReturnType<typeof spawnGroup>
+  try {
+    group = spawnGroup(
+      'bash',
+      ['-c', `exec </dev/null >>${quoted(log)} 2>&1\n${dropHostNodeEnv}\n${command}`],
+      { cwd, pidFile },
+    )
+    if (group.child.pid === undefined) throw new Error('The background command did not start')
+  } catch (error) {
+    await rm(commandFile, { force: true })
+    throw error
+  }
+  const pid = group.child.pid
+  const stop = async () => {
+    await stopGroup(pid, { pidFile, leader: group })
+    await rm(commandFile, { force: true })
+  }
   group.child.stdout.resume()
   let logFailed = false
   group.child.stderr.on('data', (data: Buffer) => {
@@ -70,7 +72,7 @@ export async function startBackground(
     pgid: pid,
     log,
     started: { conversation, name },
-    stop: () => stopGroup(pid, { pidFile, leader: group }),
+    stop,
     exited: group.ended.then(() => ({
       exitCode: group.child.exitCode,
       signal: group.child.signalCode,
@@ -108,6 +110,15 @@ export async function recordStarted(tx: Tx, { conversation, name }: Started) {
   started[conversation] = [...(started[conversation] ?? []), name]
 }
 
+export async function forgetStarted(tx: Tx, keep: (name: string) => boolean) {
+  const { started } = await tx.doc(BackgroundGroups, ROOT_CONVERSATION_ID)
+  for (const [conversation, names] of Object.entries(started)) {
+    const kept = names.filter(keep)
+    if (kept.length) started[conversation] = kept
+    else delete started[conversation]
+  }
+}
+
 export async function takeStarted(tx: Tx, conversations: ConversationId[]) {
   const { started } = await tx.doc(BackgroundGroups, ROOT_CONVERSATION_ID)
   const taken: Started[] = []
@@ -123,7 +134,8 @@ export async function stopStarted(home: string, taken: Started[]) {
     const pidFile = join(conversationGroups(home, String(conversation)), `${name}.pid`)
     const pid = await readPidFile(pidFile)
     if (pid) await stopGroup(pid, { pidFile })
-    await rm(join(conversationGroups(home, String(conversation)), `${name}.log`), { force: true })
+    for (const file of [`${name}.log`, `${name}.cmd`])
+      await rm(join(conversationGroups(home, String(conversation)), file), { force: true })
   }
 }
 
@@ -136,11 +148,53 @@ async function filesIn(directory: string) {
   }
 }
 
-export async function sweepEarlierProcesses(home: string, keep = startedByThisProcess) {
+export type Swept = {
+  conversation: ConversationId
+  name: string
+  pgid: number | null
+  command: string
+  log: string
+}
+
+async function unannounced(home: string, keep: (name: string) => boolean) {
+  const found: Swept[] = []
+  for (const id of await filesIn(groups(home))) {
+    const directory = conversationGroups(home, id)
+    for (const file of await filesIn(directory)) {
+      if (!file.endsWith('.cmd') || keep(file)) continue
+      const name = file.slice(0, -'.cmd'.length)
+      found.push({
+        conversation: Number(id) as ConversationId,
+        name,
+        pgid: (await readPidFile(join(directory, `${name}.pid`))) ?? null,
+        command: await readFile(join(directory, file), 'utf8'),
+        log: join(directory, `${name}.log`),
+      })
+    }
+  }
+  return found
+}
+
+export async function sweepEarlierProcesses(
+  home: string,
+  keep = startedByThisProcess,
+  announce: (swept: Swept) => Promise<void> = async () => {},
+) {
+  const swept = await unannounced(home, keep)
+  const owed = new Set(swept.flatMap(({ name }) => [`${name}.cmd`, `${name}.log`]))
   for (const id of await filesIn(groups(home))) {
     const directory = conversationGroups(home, id)
     await sweepPidFiles(directory, keep)
     for (const file of await filesIn(directory))
-      if (!keep(file)) await rm(join(directory, file), { force: true })
+      if (!keep(file) && !owed.has(file)) await rm(join(directory, file), { force: true })
+  }
+  for (const group of swept) {
+    await announce(group)
+    await rm(join(conversationGroups(home, String(group.conversation)), `${group.name}.cmd`), {
+      force: true,
+    })
   }
 }
+
+export const forgetCommand = (home: string, { conversation, name }: Started) =>
+  rm(join(conversationGroups(home, String(conversation)), `${name}.cmd`), { force: true })

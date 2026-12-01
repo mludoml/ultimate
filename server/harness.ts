@@ -1,7 +1,7 @@
 import { existsSync } from 'node:fs'
 import { mkdir, realpath } from 'node:fs/promises'
 import { homedir } from 'node:os'
-import { projectHome } from '../lib/project-paths.ts'
+import { privateModelsStore, projectHome } from '../lib/project-paths.ts'
 import type { Source } from '../lib/project-paths.ts'
 import { compareExtensions } from '../lib/discovery.ts'
 import { acquireLock } from '../lib/lock.ts'
@@ -9,6 +9,7 @@ import { identify } from '../lib/process-group.ts'
 import { join } from 'node:path'
 import { BACKGROUND_CONTEXT as context } from '@earendil-works/chord/context'
 import type { FauxProviderHandle } from '@earendil-works/pi-ai/providers/faux'
+import { startPiOtel } from './pi-otel.ts'
 import { ModelRuntime, SettingsManager } from '@earendil-works/pi-coding-agent'
 import { AgentDoc, createRegistry, defineDoc, Harness } from '@earendil-works/pi-durable'
 import type { JsonValue } from '@earendil-works/chord/json'
@@ -131,13 +132,26 @@ export interface HostOptions {
 export async function prepareHarness(options: HostOptions, holdWebForSwap?: HoldWebForSwap) {
   const { ultimateRoot } = options
   const projectRoot = await realpath(options.projectRoot ?? ultimateRoot)
-  const userHome = options.userHome ?? process.env.ULTIMATE_USER_HOME ?? homedir()
+  const startedOnOwnUserHome = process.env.ULTIMATE_USER_HOME
+  const userHome = options.userHome ?? startedOnOwnUserHome ?? homedir()
   const builds = createBuild(ultimateRoot)
   const home = options.home ?? process.env.ULTIMATE_HOME ?? projectHome(projectRoot, userHome)
   await mkdir(home, { recursive: true })
   let chapter = await activeChapter(home)
-  const runtime = await ModelRuntime.create({ authContext: secretsAuthContext(userHome) })
+  const runtime = await ModelRuntime.create({
+    authContext: secretsAuthContext(userHome),
+    ...(startedOnOwnUserHome ? { modelsStorePath: privateModelsStore(userHome) } : {}),
+  })
   const settings = SettingsManager.create(projectRoot)
+  const otel = await startPiOtel(settings.getGlobalSettings().packages ?? []).catch(
+    (error: unknown) => {
+      options.report?.({
+        level: 'error',
+        message: `OpenTelemetry export is off: ${error instanceof Error ? error.message : String(error)}`,
+      })
+      return undefined
+    },
+  )
   applyHttpProxySettings(settings.getGlobalSettings().httpProxy)
   configureHttpDispatcher(settings.getHttpIdleTimeoutMs())
   const registry = createRegistry()
@@ -214,6 +228,9 @@ export async function prepareHarness(options: HostOptions, holdWebForSwap?: Hold
       return chapter
     },
     callTrace: trace,
+    closeTelemetry: async () => {
+      await otel?.close()
+    },
     modelRuntime: guardedRuntime,
     settings,
     registry,
@@ -276,6 +293,7 @@ export async function prepareHarness(options: HostOptions, holdWebForSwap?: Hold
                 ),
             ),
             env: processHelperExecutionEnv,
+            telemetry: otel?.context,
             onReport: (report) =>
               options.report?.({ level: 'error', message: reportMessage(report) }),
             conversationCreated: async (tx, conversation) => {

@@ -41,24 +41,39 @@ of several slices gets one A/B on its final head, not one per slice.
 ## 2. Ask ultimate-eval (only @ultimate)
 
 A coordinator sends @ultimate the two shas, a few lines on what changed, and what to watch; @ultimate relays it.
-@ultimate, in one codemode call:
+@ultimate, in one codemode call, resolves both shas in the host clone (an unambiguous abbreviation expands to the full
+sha; a ref that does not resolve stops the relay before anything is sent) and sends the tell:
 
 ```js
+const sha = async (ref) => {
+  const r = await tools.bash({
+    command: `git -C ~/Projects/ultimate rev-parse --verify '${ref}^{commit}'`,
+  })
+  if (r.exitCode !== 0)
+    throw new Error(`${ref} is not a commit in ~/Projects/ultimate: ${r.output}`)
+  return r.output.trim()
+}
+const head = await sha('<sha under test>')
+const base = await sha('<baseline sha>')
 const text = `Request from Ultimate's @ultimate (A/B before a core change lands). A/B on ~/Projects/ultimate:
-- Under test: <full sha> (<one line on the change>).
-- Baseline: <full sha> (main).
+- Under test: ${head} (<one line on the change>).
+- Baseline: ${base} (main).
 - --scenario <the scenario from step 1>, default setup, --repeat 2 each.
-Reply with the run ids and their results when they are done.`
-await tools.tell({ project: 'ultimate-eval', text })
+When they are done, tell the run ids and their results back to Ultimate's @ultimate.`
+return { head, base, receipt: await tools.tell({ project: 'ultimate-eval', text }) }
 ```
 
-Then end the turn. The reply is the wait: ultimate-eval's "started" answer arrives as a note, the sidebar shows
-`waits on ultimate-eval · run 2/4`, and the result wakes you once (four runs take about 25 minutes). If ultimate-eval
-cannot answer (not running, its work dropped), a failed reply wakes you with the cause.
+Only once the script has returned the `{ message, delivered }` receipt, tell the branch that the A/B is relayed,
+citing both full shas and the receipt ids. Never say "relayed" before that: a failed or unsent tell then reads as
+sent.
+
+Then end the turn. The tell is one-way: the result arrives later as ultimate-eval's own `tell` (four runs take about 25
+minutes). Nothing wakes you when its run dies before telling: when the next relevant input finds
+no result after about an hour, read the run files (step 3) and `pnpm eval ab --status <label>` there yourself.
 
 ## 3. Read the results
 
-Check the reply against the run files: list the newest runs and read each `result.json`:
+Check its tell against the run files: list the newest runs and read each `result.json`:
 
 ```sh
 cd ~/Projects/ultimate-eval/runs && ls -d 2026* | tail -6

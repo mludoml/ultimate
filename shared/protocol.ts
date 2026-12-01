@@ -239,9 +239,17 @@ export interface SubscriptionsAnswer {
   ok: true
   refused: Record<number, HttpStatusOfRefusedOpen>
 }
+export interface PresentPage {
+  viewer?: string
+  login?: string
+  device: string
+  visible: boolean
+}
+export const HEARTBEAT_MS = 15_000
 export interface ServerEvents {
   stream: StreamHandshakeBeforeSubscriptions
   viewer: { viewer?: string }
+  pages: readonly PresentPage[]
   system: SystemInfo
   conversations: ConversationSummary[]
   view: StreamedView
@@ -255,4 +263,5 @@ export interface ServerEvents {
   tasksOps: readonly Op[]
   notice: Notice
   read: ReadEvent
+  heartbeat: Record<string, never>
 }

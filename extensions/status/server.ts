@@ -6,6 +6,7 @@ import { implementAction } from '../../lib/actions.ts'
 import { meansNone } from '../../lib/errors.shared.ts'
 import type { ExtensionHost } from '../../server/extensions.ts'
 import { ConversationsApi } from '../conversations/api.ts'
+import { DreamApi } from '../dream/api.ts'
 import { HealthApi } from '../health/api.ts'
 import { Branch } from '../lineage/api.ts'
 import { MessagesApi } from '../messages/api.ts'
@@ -69,9 +70,21 @@ async function agentCounts(
   const agents = open.filter(
     ({ id }, index) => branches[index] || residentChats[index] || standing.has(id),
   )
+  const owners = new Map(
+    conversations.map(({ id, parentConversationId }) => [id, parentConversationId]),
+  )
+  const working = new Set<ConversationId>()
+  for (const { id, busy } of conversations) {
+    if (!busy) continue
+    let at: ConversationId | undefined = id
+    while (at !== undefined && !working.has(at)) {
+      working.add(at)
+      at = owners.get(at)
+    }
+  }
   return {
-    busy: agents.filter(({ busy }) => busy).length,
-    idle: open.filter(({ busy }, index) => branches[index] && !busy).length,
+    busy: agents.filter(({ id }) => working.has(id)).length,
+    idle: open.filter(({ id }, index) => branches[index] && !working.has(id)).length,
   }
 }
 
@@ -84,13 +97,15 @@ export async function status(
   const update = host.want(UpdateApi)
   const watchdog = host.want(WatchdogApi)
   const health = host.want(HealthApi)
+  const dream = host.want(DreamApi)
   const updateState = update?.state().catch(meansNone)
   const conversations = host.conversations()
-  const [clone, failures, providers, open, progress, counts] = await Promise.all([
+  const [clone, failures, providers, open, dreamWaiting, progress, counts] = await Promise.all([
     updateState,
     watchdog?.failures(since),
     health?.providers(),
     host.need(MessagesApi).openQuestions(context),
+    dream?.waiting(context) ?? 0,
     projectProgress(host, signal),
     host
       .need(ConversationsApi)
@@ -143,6 +158,7 @@ export async function status(
           }
         : {}),
     },
+    waiting: open.length + dreamWaiting,
     ...counts,
     extensions: host.extensions().map(({ name, source, enabled, server }) => ({
       name,
@@ -160,6 +176,7 @@ export default function statusExtension(host: ExtensionHost) {
   host.want(UpdateApi)
   host.want(WatchdogApi)
   host.want(HealthApi)
+  host.want(DreamApi)
   return defineExtension({ name: 'status' })
 }
 

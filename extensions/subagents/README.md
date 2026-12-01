@@ -2,9 +2,12 @@ Delegate bounded work to child conversations with `subagent`, configure them fro
 
 ## The `subagent` tool
 
-- `start {agent, task, background?, fork?, isolate?}` starts a child from a definition and returns its answer
+- `start {agent, task, background?, fork?, isolate?, images?}` starts a child from a definition and returns its answer
   (foreground) or its id (background). Child ids are conversation ids.
-- `message {id, text, steer?}` steers a busy child, or queues a follow-up with `steer: false`.
+- `message {id, text, steer?, images?}` steers a busy child, or queues a follow-up with `steer: false`.
+- `images` forwards images with the task or text, resolved as for `message` (`'latest'` or an entry id, see
+  `lib/images.ts`); the instruction carries them as image blocks. A child whose model reads no images is refused,
+  and a refused start creates no child.
 - `wait {id}` returns the latest answer; `list` shows your children.
 - `stop {id}` stops the child's current work and pending reporters, even before its run starts. It lists the paths left
   uncommitted in the child's worktree; nothing is committed or deleted.
@@ -16,7 +19,9 @@ parent does not stop its children. A foreground start, message or wait returns t
 queued steering while the child keeps running; it then returns status text and the child's id, and you message, stop
 or wait again. Follow-ups do not wake waits; steering and other children's answers do.
 
-Each start or message creates a reporter that delivers the answer once, including after a restart. Undelivered answers
+Each start or message creates a reporter that delivers the answer once, including after a restart. A report's request
+id names what it reports (`subagent-answer:<answer>`, `subagent-failed:<entry>` for each input of the run), so the
+parent admits each once; `subagent stop`, `wait` and a foreground answer write the same receipt, and no report follows. Undelivered answers
 steer the current run at its next tool-round boundary, or start a run when the parent is idle. While children run or
 have inputs waiting to start, each run starts with a model-only `subagents.note` listing them, after the cached system
 prompt, which stays unchanged. Answers say `Returned model: provider/model`, read from
@@ -30,10 +35,14 @@ the stored assistant message.
   the parent. A run that a restart cut off (`interrupted`, `restart_limit`) is never retried. A later answer (a watchdog
   retry, or someone typing `continue` in the child) is delivered as a normal report, once. With the watchdog disabled the
   parent gets `[subagent <id> failed: <reason>: <error>]` instead.
+- **Stopped or failed runs.** Every run ends in one report. A person's Stop in the child reports
+  `[subagent <id> failed: stopped by the user before it answered]` with the child's last message, if it wrote one; a
+  run the parent's own message started reports its failures and Stops the same way. The parent's own `subagent stop`
+  reports nothing: its tool result is the answer. Concluding the tree reports nothing either.
 - **When Ultimate opens** it reports answers that arrived while it was closed, reading only the submissions after its
   high-water mark.
-- **Answers without a reporter.** The answer to the parent's one-way message, or to its reply to the child's own
-  question, is reported too, or an idle parent would never wake.
+- **Answers without a reporter.** The answer to the parent's message is reported too, or an idle parent would never
+  wake.
 
 Children get `subagent` only when their definition lists it in `tools`; each parent owns only its direct children.
 
@@ -82,7 +91,8 @@ Fields (others are errors):
   go in Pi's `models.json`). Unknown models are errors; a pin whose provider has no login here is skipped.
 - `thinking`: a Pi thinking level; overrides a model suffix.
 - `tools`: a YAML list, a subset of the parent's. Omitted: the parent's tools minus `subagent`. `[read, bash,
-  subagent]` opts into bounded delegation. A deferred tool named here is loaded for that conversation. Tool lists
+  subagent]` opts into bounded delegation. A deferred tool named here is loaded for that conversation. A list with `message`
+  also gets `ask`, so an agent that can message can ask the user a decision; `denyTools: [ask]` removes it. Tool lists
   select tools; they are not a shell sandbox.
 - `denyTools`: tool names removed from `tools` or the inherited ones; unknown names are ignored.
 - `skills`: a YAML list of the skill names its system prompt lists; omitted, every project skill, `[]` none. An overlay

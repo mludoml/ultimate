@@ -1,4 +1,4 @@
-Ask Gemini questions about a video from any agent, regardless of its own model, through the official Gemini API.
+Ask Gemini questions about a video through the official Gemini API, regardless of the agent's own model.
 Questions need `GEMINI_API_KEY` in Secrets (⌘K → Secrets) and are billed to that key; uploads and preparation work
 without it. The default model is `google/gemini-4-neon` with thinking `low`. Video costs about 105 tokens per
 second. Follow-ups with the same options replay the earlier questions and answers so Google can reuse the unchanged
@@ -18,6 +18,8 @@ first frame and length) or `failed` (the chip leaves with the error). Removing t
 detaches it from the draft.
 Sending appends one plain-text line per video, which the sent message shows as a chip:
 ``Attached video: `demo.webm` (42 s), id `v_…`; ask about it with video_ask``.
+When the agent that receives it is not offered `video_ask`, a hidden `video.note` before the input names a route that
+works: `tools.video_ask` from codemode when it can call it there, otherwise asking @ultimate.
 
 ## Document and events
 
@@ -49,7 +51,11 @@ without a file. Duration and range arguments are in seconds.
 | `thumbnail` | `{ id }`                                                         | A `data:image/jpeg` URL of the frame preparation took about 1 s in, or `null`.                                                                                                                 |
 | `remove`    | `{ id }`                                                         | `null`. Queues removal and waits for it, or returns if removal is already queued. The task stops preparation, deletes uploads at Google and local files, then drops the video and its threads. |
 
-The `video_ask` tool takes the same arguments as `ask` and adds a usage line to its answer. Use a bare model id or
+The `video_ask` tool is deferred: @ultimate and side-chat name it in their `tools` lists and receive it directly.
+Agents inheriting their tools can still call `tools.video_ask` from codemode when video is enabled. The attachment
+line is the same whichever agent receives it.
+
+The tool takes the same arguments as `ask` and adds a usage line to its answer. Use a bare model id or
 `google/<id>`. `thinking` is `low` (default), `medium` or `high`: Pi maps `xhigh` for gemini-4-neon to a level the
 API rejects, so it is not offered. `from` and `to` select a time range; `fps` changes sampling and `detail` is `low` or `high`.
 For a split video, the extension asks overlapping parts separately with offsets local to each part, labels

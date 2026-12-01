@@ -67,7 +67,15 @@ async function fixture() {
       .replace("'../../lib/agents.ts'", JSON.stringify(resolve('lib/agents.ts')))
       .replace("'../../lib/api-files.ts'", JSON.stringify(resolve('lib/api-files.ts'))),
   )
-  for (const file of ['api.ts', 'chapters.ts', 'models.ts', 'projects.ts', 'refs.ts', 'summary.ts'])
+  for (const file of [
+    'api.ts',
+    'chapter-worker.ts',
+    'chapters.ts',
+    'models.ts',
+    'projects.ts',
+    'refs.ts',
+    'summary.ts',
+  ])
     await cp(resolve('extensions/codemode', file), join(ultimateRoot, 'extensions/codemode', file))
   const options = {
     ultimateRoot,
@@ -164,8 +172,9 @@ it('keeps codemode guidance without repeating top-level tool schemas', async () 
   expect(text).toContain('act on them through tools.action({extension, action, args})')
   expect(text).toContain('at most 1000 models.classify/generateImages calls')
   expect(text).not.toContain('jev-1.14.0')
-  expect(text).toContain('declare const ultimate')
-  expect(text).toContain('entries(conversationId: number')
+  expect(text).toContain('ultimate.entries(conversationId, options?) — conversation history')
+  expect(text).toContain('extensions/codemode/README.md')
+  expect(text).not.toContain('declare const ultimate')
   expect(text).toContain('### `action`')
   expect(text).toContain('### `tell`')
   expect(agent.tools.map((tool) => tool.name)).toContain('read')
@@ -620,7 +629,7 @@ it('composes read and bash with private nested results and final JSON details', 
   // #159728 extended task descriptions from a script; a text result made `shown.description` undefined and wiped them.
   const extended = await run(
     server,
-    `const epic = await tools.plan({action:'create', title:'E', body:'b'});
+    `const epic = await tools.plan({action:'create', title:'E', body:'Acceptance criteria:\\n1. A'});
      const task = await tools.plan({action:'add', epic: epic.key, title:'T', role:'worker', description:'draft'});
      const shown = await tools.plan({action:'show', key: task.key});
      await tools.plan({action:'update', key: task.key, description: shown.description + '\\nmore'});

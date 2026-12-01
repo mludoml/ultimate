@@ -10,7 +10,7 @@ import type { Watch } from './extensions.ts'
 import { prepareHarness } from './harness.ts'
 import type { HostOptions, OpenHost } from './harness.ts'
 import { createSystem } from './system.ts'
-import { emit } from './events.ts'
+import { emit, recordNotice } from './events.ts'
 import { StartedEvent } from '../shared/events.ts'
 import { BACKGROUND_CONTEXT as context } from '@earendil-works/chord/context'
 import type { ChildMessage, SupervisorMessage } from './supervisor-protocol.ts'
@@ -43,8 +43,13 @@ export async function prepareServer(options: Partial<ServerOptions> = {}) {
     options.projectRoot ?? process.env.ULTIMATE_PROJECT ?? options.ultimateRoot ?? process.cwd(),
   )
   const events = new Events()
+  let opened: OpenHost | undefined
+  const unrecorded: Notice[] = []
+  const record = (entry: Notice) =>
+    recordNotice(() => opened!.harness, { extension: 'core', ...entry })
   const notice = (entry: Notice) => {
-    events.emit('notice', entry)
+    if (opened) record(entry)
+    else unrecorded.push(entry)
     reportCore({
       type: 'log',
       level: entry.level === 'warning' ? 'warn' : entry.level,
@@ -120,6 +125,7 @@ export async function prepareServer(options: Partial<ServerOptions> = {}) {
     customLogger: viteLogger(),
     clearScreen: false,
     configFile: resolvePath(ultimateRoot, 'vite.config.ts'),
+    configLoader: 'native',
     root: resolvePath(ultimateRoot, 'web'),
     server: { middlewareMode: true, hmr: false, ws: false },
     appType: 'custom',
@@ -159,7 +165,6 @@ export async function prepareServer(options: Partial<ServerOptions> = {}) {
     watcher.on('change', restartViteOnConfigChangeWithoutHmr)
     return () => watcher.off('change', restartViteOnConfigChangeWithoutHmr)
   })
-  let opened: OpenHost | undefined
   const processInfo: { activationError?: string } = {}
   let settledGoOrRelease = Promise.resolve()
   const serial = <T>(task: () => Promise<T>) => {
@@ -231,6 +236,7 @@ export async function prepareServer(options: Partial<ServerOptions> = {}) {
   )
   const openExtensionsThenServeApi = async (harness: OpenHost) => {
     opened = harness
+    for (const entry of unrecorded.splice(0)) record(entry)
     await harness.harness.commit(
       (tx) =>
         emit(tx, StartedEvent, {
@@ -290,6 +296,7 @@ export async function prepareServer(options: Partial<ServerOptions> = {}) {
         await web?.close()
         await system?.close()
         await vite.close()
+        await host.closeTelemetry()
         reportCore({ type: 'web', state: 'stopped' })
         http.closeAllConnections()
         await stopped

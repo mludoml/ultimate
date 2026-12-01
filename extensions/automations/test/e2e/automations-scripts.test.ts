@@ -6,7 +6,8 @@ import { chmod, mkdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { basename, join, resolve } from 'node:path'
 import { afterAll, afterEach, beforeAll, expect, it, vi } from 'vitest'
 import type { JsonValue } from '@earendil-works/chord/json'
-import { InboxDoc, LiveDoc } from '@earendil-works/pi-durable'
+import { InboxDoc, LiveDoc, ROOT_CONVERSATION_ID } from '@earendil-works/pi-durable'
+import { UiState } from '../../../../shared/ui-state.ts'
 import { Messages } from '../../../messages/api.ts'
 import { launchHandshake, Automations } from '../../server.ts'
 import { Done, Exited } from '../../refs.ts'
@@ -88,6 +89,10 @@ async function failed(app: NonNullable<typeof server>, id: number | undefined) {
     const live = await app.harness.snapshot(LiveDoc, id as ConversationId, context)
     return live?.run === undefined && live?.runFailure !== undefined
   })
+}
+async function concluded(app: NonNullable<typeof server>, id: number | undefined) {
+  const ui = await app.harness.snapshot(UiState, ROOT_CONVERSATION_ID, context)
+  return (ui?.['ext.conversations.concluded'] as number[] | undefined)?.includes(id!) ?? false
 }
 function call(app: NonNullable<typeof server>, action: string, id: string) {
   return app.extensions.invoke('automations', action, { id }, new AbortController().signal)
@@ -386,7 +391,7 @@ it('escalates on the third failure in a row, and when its watcher ends a turn wi
   })
 })
 
-it('stops a recurring script that prints DONE and exits 0 without waking anyone; start resumes it with its state', async () => {
+it('stops a recurring script that prints DONE and exits 0 without waking anyone and concludes its watcher; start resumes it with its state', async () => {
   const { app, folder } = sharedFixture()
   const sub = (await app.extensions.invoke(
     'automations',
@@ -420,6 +425,7 @@ it('stops a recurring script that prints DONE and exits 0 without waking anyone;
   })
   expect((await get()).script!.error).toBeUndefined()
   expect((await done()).map((e) => e.data)).toEqual([{ id: sub.id, text: 'all merged' }])
+  expect(await concluded(app, sub.script!.conversationId)).toBe(true)
   await call(app, 'resume', sub.id)
   await until(async () => (await get()).fires === 2 && (await get()).script!.state === 'stopped')
   expect(await readFile(join(folder(sub.id), 'state/n'), 'utf8')).toBe('2\n')
@@ -435,6 +441,7 @@ it('stops a recurring script that prints DONE and exits 0 without waking anyone;
   await until(async () => (await get()).script!.state === 'investigating')
   expect(await get()).toMatchObject({ enabled: true, script: { exitCode: 2 } })
   await until(async () => (await inputs(sub.script!.conversationId)).includes('automations.failed'))
+  expect(await concluded(app, sub.script!.conversationId)).toBe(false)
   expect(await done()).toHaveLength(2)
 
   // A one-shot cannot DONE: exiting without a FIRE still fails, so its subscribers are not left waiting.
@@ -846,7 +853,7 @@ it.each([false, true])(
   },
 )
 
-it('records the exit metadata and event for a successful done one-shot without a failure', async () => {
+it('records the exit metadata and event for a successful done one-shot without a failure, and concludes its watcher', async () => {
   const { app, folder } = sharedFixture()
   const sub = await create(app)
   await writeRun(folder(sub.id), "trap 'exit 0' TERM; echo FIRE done; while :; do :; done")
@@ -858,6 +865,7 @@ it('records the exit metadata and event for a successful done one-shot without a
   const saved = (await app.harness.snapshot(Automations, context))!.automations[sub.id]
   expect(saved).toMatchObject({ enabled: false, fires: 1, script: { state: 'done', exitCode: 0 } })
   expect(saved.script?.pid).toBeUndefined()
+  expect(await concluded(app, sub.script!.conversationId)).toBe(true)
   const events = await eventHost(() => app.harness, 'test').eventLog.recent({ events: [Exited] })
   expect(events.filter((event) => event.data.id === sub.id).map((event) => event.data)).toEqual([
     { id: sub.id, code: 0 },
@@ -1034,4 +1042,36 @@ it('resets a script when an update changes its ask or once: re-enabled, no old f
     expect.objectContaining({ code: 'ESRCH' }),
   )
   expect(await entries(watcher, 'automations.failed')).toHaveLength(1)
+})
+
+it('resumes a script in the same round as the update that resets it, after its old state is gone', async () => {
+  // Regression: the update's delivery removed $AUTOMATION_STATE outside the per-automation process queue, so a resume
+  // in the same tool round raced the removal: its mkdir failed with ENOENT, or the removal failed with ENOTEMPTY and
+  // the watcher never got its brief. Thousands of old files keep the removal running while the resumed script starts.
+  const { app, folder } = sharedFixture()
+  const caller = await app.harness.createConversation({ ownership: { kind: 'ownerless' } }, context)
+  const invoke = (action: string, args: JsonValue) =>
+    app.extensions.invoke('automations', action, args, new AbortController().signal, caller.id)
+  const sub = (await invoke('create', { name: 'Watch', ask: 'Watch target 1' })) as Automation
+  const watcher = (await app.harness.conversation(sub.script!.conversationId, context))!
+  await failed(app, watcher.id)
+  await writeRun(
+    folder(sub.id),
+    'touch "$AUTOMATION_STATE/mine"; until [ -e go ]; do sleep 0.05; done; echo FIRE $(ls "$AUTOMATION_STATE")',
+  )
+  await Promise.all(
+    Array.from({ length: 20000 }, (_, i) => writeFile(join(folder(sub.id), `state/old-${i}`), '')),
+  )
+
+  await invoke('update', { id: sub.id, ask: 'Watch target 2' })
+  await invoke('resume', { id: sub.id })
+  await until(
+    async () =>
+      (await watcher.context(context)).entries.filter((e) => e.kind === 'automations.writing')
+        .length === 2,
+  )
+  await writeFile(join(folder(sub.id), 'go'), '')
+  const log = async () => ((await invoke('log', { id: sub.id })) as { text: string }).text
+  await until(async () => (await log()) !== '')
+  expect(await log()).toBe('FIRE mine')
 })

@@ -5,10 +5,11 @@ import { deadline, nextTurn, retryAfter } from '../../../lib/timers.shared.ts'
 import { keepLast } from '../../../lib/errors.shared.ts'
 import type { Cancel } from '../../../lib/timers.shared.ts'
 import type { JsonValue } from '@earendil-works/chord/json'
-import { MAX_SUBSCRIPTION_BATCH_BYTES } from '../../../shared/protocol.ts'
+import { HEARTBEAT_MS, MAX_SUBSCRIPTION_BATCH_BYTES } from '../../../shared/protocol.ts'
 import type {
   ConversationSummary,
   ModelsResponse,
+  PresentPage,
   Notice,
   ReadPayload,
   ReadSpec,
@@ -56,6 +57,8 @@ export interface State {
   login?: string
   /** Whose view this tab shows, as an extension named it (`host.viewers`); absent for the shared view. */
   viewer?: string
+  /** Every page announced as a person's tab (`present`), this one included; nothing is kept when the server restarts. */
+  pages: readonly PresentPage[]
   system?: SystemInfo
   conversations: readonly ConversationSummary[]
   tasks?: TaskGraph
@@ -80,6 +83,7 @@ export interface StoreOptions {
 
 const ROOT = parseConversationId(1)
 const EVENT_SOURCE_CLOSED_NO_RETRY = 2
+const SILENT_STREAM_IS_DEAD_MS = HEARTBEAT_MS * 2 + 5_000
 const STREAM_GONE_RECONNECT_RESUBSCRIBES = 410
 const utf8Bytes = new TextEncoder()
 const jsonBytes = (value: unknown) => utf8Bytes.encode(JSON.stringify(value)).byteLength
@@ -87,6 +91,7 @@ const EMPTY_BATCH_BYTES = jsonBytes({ subscribe: [], unsubscribe: [] })
 const names = [
   'stream',
   'viewer',
+  'pages',
   'system',
   'conversations',
   'view',
@@ -100,6 +105,7 @@ const names = [
   'tasksOps',
   'notice',
   'read',
+  'heartbeat',
 ] as const satisfies readonly (keyof ServerEvents)[]
 
 const subscriptionIdPrefixedEvents = new Set<keyof ServerEvents>([
@@ -150,6 +156,7 @@ export function createStore(options: StoreOptions = {}) {
     docs: {},
     docsOf: {},
     conversations: [],
+    pages: [],
     notices: [],
     ui: {
       paletteOpen: false,
@@ -178,6 +185,8 @@ export function createStore(options: StoreOptions = {}) {
   let cancelReconcile: Cancel | undefined
   let cancelResubscribe: Cancel | undefined
   let cancelFlushTimeout: Cancel | undefined
+  let cancelSilence: Cancel | undefined
+  let heardAt = 0
   let activeFlush: AbortController | undefined
   let flushQueued = false
   let flushing = false
@@ -192,6 +201,27 @@ export function createStore(options: StoreOptions = {}) {
   const retainedConversationLimit = 6
 
   let lastSystemText: string | undefined
+  let visible: boolean | undefined
+  let lastAttempt: { stream: string; visible: boolean } | undefined
+  let announcing: string | undefined
+  function announce() {
+    const stream = streamId
+    if (visible === undefined || stream === undefined || announcing === stream) return
+    if (lastAttempt?.stream === stream && lastAttempt.visible === visible) return
+    lastAttempt = { stream, visible }
+    announcing = stream
+    void request(`/api/events/${stream}/presence`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ visible }),
+    })
+      .catch(keepLast)
+      .finally(() => {
+        if (announcing !== stream) return
+        announcing = undefined
+        announce()
+      })
+  }
   function remember(view: StreamedView, raw?: string) {
     const id = view.conversation.id
     recentViewsWithRawSnapshots.delete(id)
@@ -215,9 +245,13 @@ export function createStore(options: StoreOptions = {}) {
         if (state.viewer !== viewer) set({ viewer })
         break
       }
+      case 'pages':
+        set({ pages: data as ServerEvents['pages'] })
+        break
       case 'stream':
       case 'view':
       case 'read':
+      case 'heartbeat':
         break
       case 'system': {
         const system = data as SystemInfo
@@ -331,7 +365,7 @@ export function createStore(options: StoreOptions = {}) {
     abortActiveFlush()
     multiplexedEventSource?.close()
     multiplexedEventSource = undefined
-    streamId = undefined
+    forgetStream()
     flushing = false
     flushQueued = false
     handlers.clear()
@@ -605,6 +639,10 @@ export function createStore(options: StoreOptions = {}) {
         reconcile()
       })
   }
+  function forgetStream() {
+    streamId = undefined
+    if (state.pages.length) set({ pages: [] })
+  }
   function retireShownUntilReconcile() {
     for (const [key, { sub }] of live)
       if (key.startsWith('shown:')) {
@@ -656,16 +694,28 @@ export function createStore(options: StoreOptions = {}) {
     if (!stopped) cancelReconcile ??= nextTurn(reconcile)
   }
 
+  function heard(source: EventSourceLike) {
+    heardAt = Date.now()
+    cancelSilence?.()
+    cancelSilence = deadline(SILENT_STREAM_IS_DEAD_MS, () => {
+      if (multiplexedEventSource === source) connect()
+    })
+  }
+  function checkStream() {
+    if (!stopped && Date.now() - heardAt > HEARTBEAT_MS) connect()
+  }
+
   function connect() {
     cancelRetry?.()
     abortActiveFlush()
     multiplexedEventSource?.close()
-    streamId = undefined
+    forgetStream()
     flushing = false
     if (state.connection.status === 'open') setConnection('reconnecting')
     const current = open('/api/events')
     multiplexedEventSource = current
     opened = false
+    heard(current)
     current.addEventListener('open', () => {
       if (multiplexedEventSource !== current) return
       opened = true
@@ -673,7 +723,7 @@ export function createStore(options: StoreOptions = {}) {
     })
     current.addEventListener('error', () => {
       if (multiplexedEventSource !== current) return
-      streamId = undefined
+      forgetStream()
       abortActiveFlush()
       flushing = false
       flushQueued = false
@@ -685,6 +735,7 @@ export function createStore(options: StoreOptions = {}) {
     for (const name of names)
       current.addEventListener(name, (event) => {
         if (multiplexedEventSource !== current) return
+        heard(current)
         const raw = (event as MessageEvent<string>).data
         if (subscriptionIdPrefixedEvents.has(name)) {
           const cut = raw.indexOf('\n')
@@ -696,6 +747,7 @@ export function createStore(options: StoreOptions = {}) {
           const handshake = JSON.parse(raw) as ServerEvents['stream']
           streamId = handshake.id
           if (state.login !== handshake.login) set({ login: handshake.login })
+          announce()
           abortActiveFlush()
           flushing = false
           flushQueued = false
@@ -737,16 +789,19 @@ export function createStore(options: StoreOptions = {}) {
       connect()
       reconcile()
     },
+    checkStream,
     stop() {
       stopped = true
       cancelRetry?.()
+      cancelSilence?.()
+      cancelSilence = undefined
       cancelReconcile?.()
       cancelReconcile = undefined
       cancelResubscribe?.()
       cancelResubscribe = undefined
       abortActiveFlush()
 
-      streamId = undefined
+      forgetStream()
       flushing = false
       flushQueued = false
       maxBatchSize = Infinity
@@ -757,6 +812,12 @@ export function createStore(options: StoreOptions = {}) {
       multiplexedEventSource?.close()
       multiplexedEventSource = undefined
       if (state.connection.status === 'open') setConnection('reconnecting')
+    },
+
+    present(shown: boolean) {
+      if (visible === shown) return
+      visible = shown
+      announce()
     },
 
     show(id: ConversationId | undefined) {

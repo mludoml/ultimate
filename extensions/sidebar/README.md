@@ -10,6 +10,7 @@ Declared in `points.web.ts`, so optional extensions add to the sidebar without i
 
 - `sidebar.under-ultimate`: rows under @ultimate's (inbox fills it).
 - `sidebar.under-row`: rows under a conversation's row (side-chat shows its open side chats).
+- `sidebar.row-end`: small marks at the end of a conversation row's title line (presence shows who else is on it).
 - `sidebar.unlisted`: conversations left out of every list (side-chat names every side chat; `listed.web.ts`).
 - `sidebar.preview-up`: whether a branch has a preview running (instance provides it), shown as `preview up`.
 
@@ -70,7 +71,9 @@ model's opinion of a reply:
 - **idle**, or `preview up`.
 
 A row's mark pulses while it or any subagent works and is solid when an answer arrived since you last looked
-(`ext.conversations.seen`, the latest answer time seen; an unrecorded conversation counts as seen). A conversation
+(`ext.conversations.seen`, the latest answer time seen). An unrecorded branch counts as seen up to
+`ext.conversations.seenSince`, recorded once when seen tracking first loads, so a branch that answers without ever
+being opened still reads as unread; any other unrecorded conversation counts as seen. A conversation
 with owned children has an expandable Sub-agents group (`ext.conversations.expanded`) with each child's role, state
 and latest activity, or its plan task. A root shows none: it runs no turns.
 

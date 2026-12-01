@@ -574,6 +574,33 @@ it('a recording whose transcript is empty is never sent to the model', async () 
   expect(f.requests).toHaveLength(asked)
 })
 
+it('loads video_ask in a side chat fork even when the source has not loaded it', async () => {
+  const f = await fixture()
+  const { source } = await secondSource(f, 'Coordinator')
+  const agent = async (id: ConversationId) =>
+    (await f.server.harness.conversation(id, context))!.agent(context)
+  const before = await agent(source)
+  expect(before.tools.map((tool) => tool.name)).not.toContain('video_ask')
+  expect(before.deferred.map((tool) => tool.name)).toContain('video_ask')
+  const fork = await f.turn({ source, key: 'video', text: 'Discuss the video' })
+  expect((await agent(fork.id)).tools.map((tool) => tool.name)).toContain('video_ask')
+})
+
+it('gives a fork the tools the side-chat definition names, also when its source lists fewer', async () => {
+  const f = await fixture()
+  const { source } = await secondSource(f, 'Finance')
+  await f.server.harness.commit(async (tx) => {
+    ;(await tx.doc(AgentDoc, source)).tools = ['read', 'bash', 'write', 'edit']
+  }, context)
+  const fork = await f.turn({ source, key: 'video', text: 'Discuss the video' })
+  const offered = (
+    await (await f.server.harness.conversation(fork.id, context))!.agent(context)
+  ).tools.map((tool) => tool.name)
+  expect(offered).toEqual(
+    expect.arrayContaining(['read', 'bash', 'video_ask', 'codemode', 'ui', 'side_chat_handoff']),
+  )
+})
+
 it('only the side chat fork has ui, and its requests name the page that sent the turn', async () => {
   const f = await fixture()
   const first = await f.turn({ key: 'one', text: 'start', page: 'voice-page' })
